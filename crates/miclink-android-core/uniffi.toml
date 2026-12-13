@@ -1,0 +1,4 @@
+[bindings.kotlin]
+package_name = "org.miclink.core"
+cdylib_name = "miclink_android_core"
+android = true

@@ -15,7 +15,7 @@ pub async fn run() -> io::Result<()> {
     let mut phase = 0u32;
     loop {
         timer.tick().await;
-        for sample in pcm.chunks_exact_mut(2) {
+        for sample in pcm.as_chunks_mut::<2>().0 {
             let value = ((TAU * f64::from(phase) / 48_000.0).sin() * 8192.0) as i16;
             sample.copy_from_slice(&value.to_le_bytes());
             phase = (phase + 440) % 48_000;

@@ -52,8 +52,9 @@ impl Output {
         let mut filled = 0;
         for chunk in out.chunks_mut(2 * SAMPLES) {
             let count = self.pcm.pop_slice(&mut scratch[..chunk.len() / 2]);
-            for (dst, sample) in chunk.chunks_exact_mut(2).zip(&scratch[..count]) {
-                dst.copy_from_slice(&sample.to_le_bytes());
+            let (samples, _) = chunk.as_chunks_mut::<2>();
+            for (dst, sample) in samples.iter_mut().zip(&scratch[..count]) {
+                *dst = sample.to_le_bytes();
             }
             filled += count * 2;
             if count * 2 < chunk.len() {

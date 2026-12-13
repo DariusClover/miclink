@@ -1,7 +1,7 @@
 # miclink
 
 Android envía audio a Linux, que lo publica como micrófono virtual. USB usa
-`adb forward` y Bluetooth Classic usa RFCOMM/SPP.
+`adb reverse` y Bluetooth Classic usa RFCOMM/SPP.
 
 ## Mapa del monorepo
 

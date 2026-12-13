@@ -88,8 +88,8 @@ async fn session(
                     let received = Instant::now();
                     decoder.feed(&bytes[..n], |frame| {
                         let mut block = [0; SAMPLES];
-                        for (sample, pair) in block.iter_mut().zip(frame.pcm.chunks_exact(2)) {
-                            *sample = i16::from_le_bytes([pair[0], pair[1]]);
+                        for (sample, pair) in block.iter_mut().zip(frame.pcm.as_chunks::<2>().0) {
+                            *sample = i16::from_le_bytes(*pair);
                         }
                         if jitter.insert(frame.seq, block, received) == Insert::Overrun {
                             stats.overruns.fetch_add(1, Ordering::Relaxed);

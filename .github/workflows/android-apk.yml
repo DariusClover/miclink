@@ -1,0 +1,77 @@
+name: Android APK
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/miclink-proto/**'
+      - 'crates/miclink-android-core/**'
+      - 'android-app/**'
+      - '.github/workflows/android-apk.yml'
+      - '.cargo/config.toml'
+      - '.agents/skills/android-rust-uniffi/scripts/gen-uniffi-kotlin.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: 28.2.13676358
+      JNI: android-app/app/src/main/jniLibs
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Install Android toolchain
+        run: |
+          sdkmanager "ndk;$NDK_VERSION" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          rustup target add aarch64-linux-android
+          sudo apt-get update
+          sudo apt-get install -y clang mold gawk
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Compile arm64-v8a
+        working-directory: crates/miclink-android-core
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: |
+          cargo ndk -t arm64-v8a -p 27 -o "$GITHUB_WORKSPACE/$JNI" build --release --lib
+      - name: Generate Kotlin from the packaged library
+        working-directory: crates/miclink-android-core
+        run: |
+          cargo build --locked --features bindgen --bin uniffi-bindgen --target-dir "$RUNNER_TEMP/bindgen"
+          export UNIFFI_BINDGEN="$RUNNER_TEMP/bindgen/debug/uniffi-bindgen"
+          bash "$GITHUB_WORKSPACE/.agents/skills/android-rust-uniffi/scripts/gen-uniffi-kotlin.sh" \
+            "$GITHUB_WORKSPACE/$JNI/arm64-v8a/libmiclink_android_core.so" \
+            "$GITHUB_WORKSPACE/android-app/app/src/main/java"
+      - name: Assemble debug APK
+        working-directory: android-app
+        run: gradle assembleDebug
+      - name: Check packaged native libraries and 16 KB alignment
+        run: |
+          apk=android-app/app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
+          unpacked="$RUNNER_TEMP/miclink-apk"
+          unzip -q "$apk" 'lib/*' -d "$unpacked"
+          abi="$unpacked/lib/arm64-v8a"
+          test -f "$abi/libmiclink_android_core.so"
+          test -f "$abi/libjnidispatch.so"
+          test "$(ls -A "$unpacked/lib")" = arm64-v8a
+          for lib in "$abi"/*.so; do
+            "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -lW "$lib" |
+              gawk '$1 == "LOAD" { count++; if (strtonum($NF) < 16384) bad=1 } END { exit (!count || bad) }'
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: miclink-debug-arm64-v8a
+          path: android-app/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

@@ -1,0 +1,134 @@
+use crate::session::{mark_streaming, CANCEL, OVERRUNS, PACKETS};
+use miclink_proto::{Format, Frame};
+use oboe::{
+    AudioApi, AudioInputCallback, AudioInputStreamSafe, AudioStream, AudioStreamBuilder,
+    DataCallbackResult, Mono, PerformanceMode,
+};
+use ringbuf::{traits::*, HeapProd, HeapRb};
+use std::{
+    io::{self, Write},
+    net::{TcpStream, ToSocketAddrs},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::Duration,
+};
+
+const SAMPLES: usize = 480;
+
+#[derive(Clone, Copy)]
+struct Block {
+    index: u64,
+    samples: [i16; SAMPLES],
+}
+
+struct Capture {
+    producer: HeapProd<Block>,
+    block: Block,
+    used: usize,
+}
+
+static CAPTURE_FAILED: AtomicBool = AtomicBool::new(false);
+
+impl AudioInputCallback for Capture {
+    type FrameType = (i16, Mono);
+
+    fn on_audio_ready(
+        &mut self,
+        _: &mut dyn AudioInputStreamSafe,
+        mut samples: &[i16],
+    ) -> DataCallbackResult {
+        if CANCEL.load(Ordering::Acquire) {
+            return DataCallbackResult::Stop;
+        }
+        while !samples.is_empty() {
+            let take = samples.len().min(SAMPLES - self.used);
+            self.block.samples[self.used..self.used + take].copy_from_slice(&samples[..take]);
+            self.used += take;
+            samples = &samples[take..];
+            if self.used == SAMPLES {
+                if self.producer.try_push(self.block).is_err() {
+                    OVERRUNS.fetch_add(1, Ordering::Relaxed);
+                }
+                self.used = 0;
+                self.block.index += 1;
+            }
+        }
+        DataCallbackResult::Continue
+    }
+
+    fn on_error_after_close(&mut self, _: &mut dyn AudioInputStreamSafe, _: oboe::Error) {
+        CAPTURE_FAILED.store(true, Ordering::Release);
+    }
+}
+
+fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
+    let mut error = io::Error::other("Host sin dirección TCP");
+    for address in (host, port).to_socket_addrs()? {
+        if CANCEL.load(Ordering::Acquire) {
+            break;
+        }
+        match TcpStream::connect_timeout(&address, Duration::from_secs(2)) {
+            Ok(socket) => return Ok(socket),
+            Err(e) => error = e,
+        }
+    }
+    Err(error)
+}
+
+pub(super) fn run(host: &str, port: u16) -> io::Result<()> {
+    let mut socket = connect(host, port)?;
+    socket.set_nodelay(true)?;
+    socket.set_write_timeout(Some(Duration::from_millis(500)))?;
+    if CANCEL.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let (producer, mut consumer) = HeapRb::<Block>::new(8).split();
+    CAPTURE_FAILED.store(false, Ordering::Release);
+    let callback = Capture {
+        producer,
+        block: Block {
+            index: 0,
+            samples: [0; SAMPLES],
+        },
+        used: 0,
+    };
+    let mut stream = AudioStreamBuilder::default()
+        .set_input()
+        .set_mono()
+        .set_i16()
+        .set_audio_api(AudioApi::AAudio)
+        .set_sample_rate(48_000)
+        .set_performance_mode(PerformanceMode::LowLatency)
+        .set_callback(callback)
+        .open_stream()
+        .map_err(|e| io::Error::other(format!("AAudio open: {e:?}")))?;
+    stream
+        .start()
+        .map_err(|e| io::Error::other(format!("AAudio start: {e:?}")))?;
+    mark_streaming();
+    let mut wire = Vec::with_capacity(27 + SAMPLES * 2);
+    while !CANCEL.load(Ordering::Acquire) {
+        if CAPTURE_FAILED.load(Ordering::Acquire) {
+            return Err(io::Error::other("Captura AAudio desconectada"));
+        }
+        let Some(block) = consumer.try_pop() else {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        let mut pcm = [0; SAMPLES * 2];
+        for (dst, sample) in pcm.as_chunks_mut::<2>().0.iter_mut().zip(block.samples) {
+            *dst = sample.to_le_bytes();
+        }
+        wire.clear();
+        Frame {
+            seq: block.index as u32,
+            timestamp_us: block.index * 10_000,
+            format: Format::MONO_48K,
+            pcm: &pcm,
+        }
+        .encode(&mut wire)?;
+        socket.write_all(&wire)?;
+        PACKETS.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+}

@@ -1,0 +1,98 @@
+--- a/.agents/skills/linux-transport-adb-bluez/references/transport-spec.md
++++ b/.agents/skills/linux-transport-adb-bluez/references/transport-spec.md
+@@ -2,11 +2,10 @@
+ 
+ ## USB
+ 
+-Android escucha en `127.0.0.1:5550`. Linux usa la conexión TCP local a
+-`127.0.0.1:5550` que ADB redirige al teléfono. Con la depuración USB autorizada,
+-fija el serial USB y ejecuta `adb -s SERIAL forward --no-rebind tcp:5550 tcp:5550`.
+-El mapeo pertenece al servidor ADB local y solo puede usar ese puerto para un
+-dispositivo a la vez. El comando de consulta lista mapeos en todo el servidor.
++Linux escucha en `127.0.0.1:5550` con `miclink-linux serve`. Android se conecta
++como cliente a `127.0.0.1:5550` en el teléfono. Con la depuración USB autorizada,
++`adb -s SERIAL reverse --no-rebind tcp:5550 tcp:5550` lleva esa conexión al
++servidor Linux. El mapeo inverso pertenece al dispositivo seleccionado.
+ 
+ ```sh
+ scripts/adb-tunnel.sh up SERIAL
+@@ -15,7 +14,7 @@
+ ```
+ 
+ Las rutas del ejemplo son relativas a la skill. Un estado activo confirma
+-el mapeo. La prueba del flujo requiere que el servidor Android esté escuchando.
++el mapeo. La prueba del flujo requiere que el servidor Linux esté escuchando y Android inicie la captura.
+ 
+ ## Bluetooth Classic
+ 
+--- a/.agents/skills/linux-transport-adb-bluez/scripts/adb-tunnel.sh
++++ b/.agents/skills/linux-transport-adb-bluez/scripts/adb-tunnel.sh
+@@ -1,47 +1,2 @@
+ #!/usr/bin/env bash
+-set -euo pipefail
+-
+-if [[ $# -ne 2 || ! "$1" =~ ^(up|down|status)$ || -z "$2" || "$2" == *[[:space:]]* || "$2" == -* ]]; then
+-  echo "Uso: ${0##*/} {up|down|status} SERIAL" >&2
+-  exit 2
+-fi
+-
+-action=$1
+-serial=$2
+-endpoint=tcp:5550
+-if ! command -v adb >/dev/null; then
+-  echo 'ADB no está en PATH.' >&2
+-  exit 1
+-fi
+-
+-# forward --list muestra todos los seriales del servidor ADB.
+-mappings=$(adb forward --list)
+-mapping=$(awk -v local_endpoint="$endpoint" '$2 == local_endpoint { print $1, $2, $3 }' <<< "$mappings")
+-expected="$serial $endpoint $endpoint"
+-
+-if [[ -n "$mapping" && "$mapping" != "$expected" ]]; then
+-  printf 'Conflicto en %s: %s\n' "$endpoint" "$mapping" >&2
+-  exit 1
+-fi
+-
+-case "$action" in
+-  up)
+-    if [[ -z "$mapping" ]]; then
+-      adb -s "$serial" forward --no-rebind "$endpoint" "$endpoint"
+-    fi
+-    printf 'Activo: %s\n' "$expected"
+-    ;;
+-  down)
+-    if [[ -n "$mapping" ]]; then
+-      adb -s "$serial" forward --remove "$endpoint"
+-    fi
+-    printf 'Sin mapeo: %s\n' "$expected"
+-    ;;
+-  status)
+-    if [[ -z "$mapping" ]]; then
+-      printf 'Sin mapeo: %s\n' "$expected"
+-      exit 1
+-    fi
+-    printf 'Activo: %s\n' "$expected"
+-    ;;
+-esac
++exec "$(dirname -- "$0")/../../../../scripts/adb-tunnel.sh" "$@"
+--- a/.agents/skills/linux-transport-adb-bluez/SKILL.md
++++ b/.agents/skills/linux-transport-adb-bluez/SKILL.md
+@@ -1,7 +1,7 @@
+ ---
+ name: linux-transport-adb-bluez
+ description: >-
+-  Usa esta skill para el túnel USB con adb forward, sockets Bluetooth Classic
++  Usa esta skill para el túnel USB con adb reverse, sockets Bluetooth Classic
+   RFCOMM/SPP con BlueZ, emparejamiento o backoff de reconexión. Use for ADB
+   forwarding, BlueZ RFCOMM/SPP links, pairing, or reconnect backoff. Excluye
+   tareas limitadas al parser binario, al servicio de micrófono Android o al
+@@ -11,7 +11,7 @@
+ # Transportes ADB y BlueZ
+ 
+ 1. Lee [el contrato de transporte](references/transport-spec.md) para los roles, la UUID y los estados de reconexión.
+-2. En USB, selecciona el dispositivo por serial y mapea `adb forward tcp:5550 tcp:5550` sin sobrescribir otro dueño del puerto. Usa [adb-tunnel.sh](scripts/adb-tunnel.sh) para crear, inspeccionar o retirar el mapeo.
++2. En USB, selecciona el dispositivo por serial y mapea `adb reverse tcp:5550 tcp:5550` sin sobrescribir otro dueño del puerto. Usa [adb-tunnel.sh](scripts/adb-tunnel.sh) para crear, inspeccionar o retirar el mapeo.
+ 3. En Bluetooth Classic, gestiona RFCOMM/SPP con `bluer` y la UUID compartida con Android. Ejecuta emparejamiento, D-Bus y E/S en el plano de control o transporte, fuera del hilo de audio.
+ 4. Verifica los flujos con una lectura parcial, desconexión, cancelación durante el backoff y reconexión. En cada socket nuevo entrega un flujo limpio al parser y limita las colas.
+ 
