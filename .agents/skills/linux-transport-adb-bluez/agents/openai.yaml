@@ -1,0 +1,3 @@
+interface:
+  display_name: "Transporte Linux ADB y BlueZ"
+  short_description: "Gestiona USB, RFCOMM y reconexión en Linux"

@@ -1,0 +1,3 @@
+interface:
+  display_name: "Rust con 8 GB y CI"
+  short_description: "Verifica Rust con poca RAM y empaqueta Android en CI"

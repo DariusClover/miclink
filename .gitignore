@@ -1,0 +1,11 @@
+/target
+**/target
+/android-app/.gradle
+/android-app/build
+/android-app/app/build
+/android-app/local.properties
+*.apk
+*.aab
+*.so
+.DS_Store
+.codex-bootstrap-prompt.md

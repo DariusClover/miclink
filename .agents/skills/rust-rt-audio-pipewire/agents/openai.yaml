@@ -1,0 +1,3 @@
+interface:
+  display_name: "Fuente virtual PipeWire"
+  short_description: "Publica audio en Linux con un callback de tiempo real"

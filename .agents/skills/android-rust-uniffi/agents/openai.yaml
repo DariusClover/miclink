@@ -1,0 +1,3 @@
+interface:
+  display_name: "Android Rust y UniFFI"
+  short_description: "Integra captura Android, UniFFI y el servicio Kotlin"
