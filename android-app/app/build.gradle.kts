@@ -6,7 +6,12 @@ plugins {
 android {
     namespace = "org.miclink.app"
     compileSdk = 35
-    ndkVersion = "28.2.13676358"
+    val runnerNdk = providers.environmentVariable("ANDROID_NDK_HOME").orNull
+    if (runnerNdk != null) {
+        ndkPath = runnerNdk
+    } else {
+        ndkVersion = "28.2.13676358"
+    }
     defaultConfig {
         applicationId = "org.miclink.app"
         minSdk = 27

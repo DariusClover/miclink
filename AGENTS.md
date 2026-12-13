@@ -24,6 +24,12 @@ CARGO_BUILD_JOBS=2 cargo test -p miclink-proto
 No compiles con el NDK de Android en local salvo solicitud explícita del
 usuario. Ejecuta los builds completos de Android en GitHub Actions.
 
+En GitHub Actions está prohibido usar `android-actions/setup-android@v3` porque intenta instalar el paquete obsoleto `tools`. Configura el SDK con el `sdkmanager` de `$ANDROID_HOME/cmdline-tools`. Prioriza `ANDROID_NDK_ROOT`, seguido de `ANDROID_NDK_LATEST_HOME` y del NDK instalado más reciente en `$ANDROID_HOME/ndk`. Exporta la ruta seleccionada en `ANDROID_NDK`, `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT` y `NDK_HOME`.
+
+Con cargo-ndk 4.x usa `--platform 27` para seleccionar la API mínima de Android. La opción `-p` selecciona un paquete Cargo.
+
+Para reducir los errores HTTP 429 de Maven Central en runners de GitHub Actions, declara `maven(url = "https://maven-central.storage-download.googleapis.com/maven2")` inmediatamente antes de `mavenCentral()` en `pluginManagement` y `dependencyResolutionManagement`. Conserva `google()`, `mavenCentral()` y `gradlePluginPortal()` en sus bloques originales y mantén habilitada la caché de `gradle/actions/setup-gradle`.
+
 ## Uso obligatorio de skills
 
 - Si trabajas en la fuente virtual, el hilo PipeWire o el callback de tiempo real, entonces usa `$rust-rt-audio-pipewire`.

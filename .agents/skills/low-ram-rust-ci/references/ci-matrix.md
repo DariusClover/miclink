@@ -27,13 +27,12 @@ Pasos del job Android, desde la raíz del repositorio.
 
 1. Instala los targets Rust de las ABI seleccionadas. Empieza con
    `aarch64-linux-android` para dispositivos y `x86_64-linux-android` para
-   pruebas de emulador. Instala un NDK r28 o superior y fija su versión también
-   en Gradle. Mantén separados el lockfile y la caché del crate Android.
+   pruebas de emulador. Comparte el NDK seleccionado por el runner con Gradle. Mantén separados el lockfile y la caché del crate Android.
 2. Genera bibliotecas por ABI y cópialas al árbol `jniLibs`. Ejemplo para
    el perfil `minSdk=27` una vez incorporadas las dependencias Android.
 
    ```sh
-   cargo ndk -t arm64-v8a -t x86_64 -p 27 -o android-app/app/src/main/jniLibs \
+   cargo ndk -t arm64-v8a -t x86_64 --platform 27 -o android-app/app/src/main/jniLibs \
      build --locked --release --manifest-path crates/miclink-android-core/Cargo.toml
    ```
 3. Ejecuta el generador UniFFI de la misma versión que el crate. Usa el
