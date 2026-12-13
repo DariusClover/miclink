@@ -12,13 +12,15 @@ use std::{
     io,
     rc::Rc,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
 };
 
 #[derive(Default)]
 pub struct Shared {
+    pub connected: AtomicBool,
+    pub packets: AtomicU64,
     pub session_start: AtomicU64,
     pub underruns: AtomicU64,
     pub missing_buffers: AtomicU64,
@@ -175,6 +177,26 @@ pub fn run(output: Output, commands: pw::channel::Receiver<()>) -> Result<(), Bo
 mod tests {
     use super::*;
     use ringbuf::{traits::*, HeapRb};
+
+    #[test]
+    fn same_output_resumes_after_silence() {
+        let (mut tx, rx) = HeapRb::new(8).split();
+        let stats = Arc::new(Shared::default());
+        let mut output = Output::new(rx, stats.clone());
+        let mut out = [0; 4];
+        tx.push_slice(&[12, 34, 56]);
+        output.fill(&mut out);
+        assert_eq!(out, [12, 0, 34, 0]);
+        stats.session_start.store(3, Ordering::Release);
+        for _ in 0..10 {
+            output.fill(&mut out);
+            assert_eq!(out, [0; 4]);
+        }
+        tx.push_slice(&[78, 90]);
+        output.fill(&mut out);
+        assert_eq!(out, [78, 0, 90, 0]);
+        assert_eq!(stats.underruns.load(Ordering::Relaxed), 10);
+    }
 
     #[test]
     fn reset_and_zero_fill_across_partial_quantum() {

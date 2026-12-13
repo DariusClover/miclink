@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
 miclink-proto = { path = "../miclink-proto" }
 pipewire = { version = "0.10.1", features = ["v0_3_49"] }
 ringbuf = "0.4.8"
-tokio = { version = "1", features = ["rt", "macros", "io-util", "net", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "macros", "io-util", "net", "process", "signal", "sync", "time"] }

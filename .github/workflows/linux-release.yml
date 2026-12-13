@@ -1,0 +1,33 @@
+name: Linux release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-release:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev mold pkg-config libpipewire-0.3-dev
+          rustup update stable
+          rustup default stable
+          rustup component add clippy
+      - run: cargo check --locked
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace -- -D warnings
+      - run: cargo build --locked --release -p miclink-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: miclink-linux-x86_64
+          path: target/release/miclink-linux
+          if-no-files-found: error

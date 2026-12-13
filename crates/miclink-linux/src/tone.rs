@@ -1,10 +1,10 @@
-use super::{ADDRESS, INTERVAL, SAMPLES};
+use super::{INTERVAL, SAMPLES};
 use miclink_proto::{Format, Frame};
 use std::{f64::consts::TAU, io};
 use tokio::{io::AsyncWriteExt, net::TcpStream, time};
 
-pub async fn run() -> io::Result<()> {
-    let mut socket = TcpStream::connect(ADDRESS).await?;
+pub async fn run(port: u16) -> io::Result<()> {
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await?;
     socket.set_nodelay(true)?;
     let mut timer = time::interval(INTERVAL);
     timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);

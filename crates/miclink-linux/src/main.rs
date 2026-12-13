@@ -1,23 +1,59 @@
 mod audio;
 mod server;
 mod tone;
+mod usb;
 
+use clap::{Parser, Subcommand};
 use std::{io, time::Duration};
 
-const ADDRESS: &str = "127.0.0.1:5550";
 const INTERVAL: Duration = Duration::from_millis(10);
 const SAMPLES: usize = 480;
 type Block = [i16; SAMPLES];
 
+#[derive(Parser)]
+#[command(about = "Micrófono virtual PipeWire. Sin subcomando inicia serve.")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Mode>,
+    /// Puerto TCP local del enlace
+    #[arg(long, global = true, default_value_t = 5550, value_parser = clap::value_parser!(u16).range(1..))]
+    port: u16,
+    /// Seleccionar MicLink Virtual Mic como entrada predeterminada con pactl
+    #[arg(long, global = true)]
+    set_default: bool,
+}
+
+#[derive(Subcommand)]
+enum Mode {
+    /// Detectar un teléfono USB y mantener adb reverse
+    Usb,
+    /// Escuchar en localhost sin gestionar ADB
+    Serve,
+    /// Enviar un tono de 440 Hz a un servidor local
+    TestTone,
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
-    let mut args = std::env::args().skip(1);
-    match (args.next().as_deref(), args.next()) {
-        (None | Some("serve"), None) => server::run().await,
-        (Some("test-tone"), None) => tone::run().await,
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "usage: miclink-linux [serve|test-tone]",
-        )),
+    let cli = Cli::parse();
+    match cli.command.unwrap_or(Mode::Serve) {
+        Mode::TestTone => tone::run(cli.port).await,
+        mode => server::run(cli.port, matches!(mode, Mode::Usb), cli.set_default).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usb_options() {
+        assert_eq!(Cli::try_parse_from(["miclink", "usb"]).unwrap().port, 5550);
+        let cli =
+            Cli::try_parse_from(["miclink", "usb", "--port", "6000", "--set-default"]).unwrap();
+        assert!(cli.set_default && cli.port == 6000);
+        for port in ["0", "65536", "abc"] {
+            assert!(Cli::try_parse_from(["miclink", "usb", "--port", port]).is_err());
+        }
     }
 }

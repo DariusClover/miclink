@@ -1,0 +1,12 @@
+[Unit]
+Description=MicLink Virtual Mic (USB)
+After=pipewire.service
+Wants=pipewire.service
+
+[Service]
+ExecStart=%h/.local/bin/miclink-linux usb
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

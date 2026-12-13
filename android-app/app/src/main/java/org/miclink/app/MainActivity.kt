@@ -4,10 +4,14 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
@@ -37,7 +41,9 @@ class MainActivity : Activity() {
                 ConnectionState.DISCONNECTED -> "Desconectado"
             }
             stats.text = listOfNotNull(state, current.lastError, "Paquetes enviados: ${current.packetsSent}",
-                "Desbordamientos: ${current.overruns}").joinToString("\n")
+                "Desbordamientos: ${current.overruns}",
+                "Reinicios de audio: ${current.audioRestarts}",
+                "Reconexiones TCP: ${current.tcpReconnects}").joinToString("\n")
             handler.postDelayed(this, 500)
         }
     }
@@ -49,12 +55,21 @@ class MainActivity : Activity() {
         port = findViewById(R.id.port)
         toggle = findViewById(R.id.toggle)
         stats = findViewById(R.id.stats)
+        findViewById<Button>(R.id.batterySettings).setOnClickListener {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        }
         toggle.setOnClickListener {
             when (getStats().connectionState) {
                 ConnectionState.IDLE, ConnectionState.DISCONNECTED -> requestStart()
                 else -> startService(Intent(this, MiclinkService::class.java).setAction(MiclinkService.STOP))
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val exempt = requireNotNull(getSystemService(PowerManager::class.java)).isIgnoringBatteryOptimizations(packageName)
+        findViewById<View>(R.id.batteryWarning).visibility = if (exempt) View.GONE else View.VISIBLE
     }
 
     private fun requiredPermissions() = buildList {

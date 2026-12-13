@@ -51,8 +51,8 @@ permisos y el componente dentro del manifiesto fusionado.
 
 ## Empaquetado y verificación
 
-En CI usa `cargo-ndk` y conserva `-Wl,-z,max-page-size=16384` en el enlace
-Rust para Android. Usa un NDK r28 o superior y AGP 8.5.1 o superior para
+En CI usa `cargo ndk --platform 27` y conserva `-Wl,-z,max-page-size=16384` en el enlace
+Rust para Android. Usa el NDK seleccionado por el runner y AGP 8.5.1 o superior para
 el empaquetado de bibliotecas nativas sin comprimir. Inspecciona todos los
 segmentos LOAD de cada `.so` con `llvm-readelf -lW` para verificar una
 alineación de al menos `0x4000`, incluido cualquier runtime compartido.

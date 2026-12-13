@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.widget.Toast
 import org.miclink.core.ConnectionState
 import org.miclink.core.getStats
@@ -27,10 +28,28 @@ class MiclinkService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var started = false
+    private val wakeLock by lazy {
+        requireNotNull(getSystemService(PowerManager::class.java))
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MicLink:Streaming")
+            .apply { setReferenceCounted(false) }
+    }
+
+    private fun updateWakeLock(streaming: Boolean) {
+        if (streaming && !wakeLock.isHeld) wakeLock.acquire()
+        if (!streaming && wakeLock.isHeld) wakeLock.release()
+    }
+
+    private fun stopCapture() {
+        updateWakeLock(false)
+        if (started) stopStream()
+    }
+
     private val monitor = object : Runnable {
         override fun run() {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) stopStream()
-            when (getStats().connectionState) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) stopCapture()
+            val state = getStats().connectionState
+            updateWakeLock(state == ConnectionState.STREAMING)
+            when (state) {
                 ConnectionState.DISCONNECTED, ConnectionState.IDLE -> stopSelf()
                 else -> handler.postDelayed(this, 250)
             }
@@ -39,13 +58,13 @@ class MiclinkService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null || intent.action == STOP) {
-            stopStream()
+            stopCapture()
             if (!started) stopSelf()
             return START_NOT_STICKY
         }
         if (started) return START_NOT_STICKY
         try {
-            val manager = getSystemService(NotificationManager::class.java)
+            val manager = requireNotNull(getSystemService(NotificationManager::class.java))
             manager.createNotificationChannel(NotificationChannel(CHANNEL, "Micrófono", NotificationManager.IMPORTANCE_LOW))
             val pendingFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             val stop = PendingIntent.getService(this, 1, Intent(this, MiclinkService::class.java).setAction(STOP), pendingFlags)
@@ -75,7 +94,7 @@ class MiclinkService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacks(monitor)
-        if (started) stopStream()
+        stopCapture()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }

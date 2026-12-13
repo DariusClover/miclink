@@ -9,4 +9,4 @@
 *.so
 .DS_Store
 .codex-bootstrap-prompt.md
-.agents
+copilot-instructions.md

@@ -1,4 +1,6 @@
-use crate::session::{mark_streaming, CANCEL, OVERRUNS, PACKETS};
+use crate::session::{
+    mark_streaming, retrying, AUDIO_RESTARTS, CANCEL, OVERRUNS, PACKETS, TCP_RECONNECTS,
+};
 use miclink_proto::{Format, Frame};
 use oboe::{
     AudioApi, AudioInputCallback, AudioInputStreamSafe, AudioStream, AudioStreamBuilder,
@@ -10,7 +12,7 @@ use std::{
     net::{TcpStream, ToSocketAddrs},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SAMPLES: usize = 480;
@@ -67,7 +69,7 @@ fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
         if CANCEL.load(Ordering::Acquire) {
             break;
         }
-        match TcpStream::connect_timeout(&address, Duration::from_secs(2)) {
+        match TcpStream::connect_timeout(&address, Duration::from_millis(500)) {
             Ok(socket) => return Ok(socket),
             Err(e) => error = e,
         }
@@ -76,7 +78,37 @@ fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
 }
 
 pub(super) fn run(host: &str, port: u16) -> io::Result<()> {
+    let mut delay_ms = 200;
+    let mut connected = false;
+    let mut captured = false;
+    while !CANCEL.load(Ordering::Acquire) {
+        let before = PACKETS.load(Ordering::Relaxed);
+        match attempt(host, port, &mut connected, &mut captured) {
+            Ok(()) => break,
+            Err(error) => retrying(&error),
+        }
+        if PACKETS.load(Ordering::Relaxed) != before {
+            delay_ms = 200;
+        }
+        for _ in 0..delay_ms / 20 {
+            if CANCEL.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        delay_ms = (delay_ms * 2).min(2000);
+    }
+    Ok(())
+}
+
+// Reopen both ends together. A fresh TCP session resets Linux playout when
+// the new AAudio callback starts its sample clock at zero.
+fn attempt(host: &str, port: u16, connected: &mut bool, captured: &mut bool) -> io::Result<()> {
     let mut socket = connect(host, port)?;
+    if *connected {
+        TCP_RECONNECTS.fetch_add(1, Ordering::Relaxed);
+    }
+    *connected = true;
     socket.set_nodelay(true)?;
     socket.set_write_timeout(Some(Duration::from_millis(500)))?;
     if CANCEL.load(Ordering::Acquire) {
@@ -105,16 +137,29 @@ pub(super) fn run(host: &str, port: u16) -> io::Result<()> {
     stream
         .start()
         .map_err(|e| io::Error::other(format!("AAudio start: {e:?}")))?;
+    if *captured {
+        AUDIO_RESTARTS.fetch_add(1, Ordering::Relaxed);
+    }
+    *captured = true;
     mark_streaming();
+    let mut last_block = Instant::now();
     let mut wire = Vec::with_capacity(27 + SAMPLES * 2);
     while !CANCEL.load(Ordering::Acquire) {
         if CAPTURE_FAILED.load(Ordering::Acquire) {
             return Err(io::Error::other("Captura AAudio desconectada"));
         }
         let Some(block) = consumer.try_pop() else {
+            // Some routes stop delivering callbacks without reporting an error.
+            if last_block.elapsed() >= Duration::from_secs(2) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "AAudio sin muestras",
+                ));
+            }
             thread::sleep(Duration::from_millis(2));
             continue;
         };
+        last_block = Instant::now();
         let mut pcm = [0; SAMPLES * 2];
         for (dst, sample) in pcm.as_chunks_mut::<2>().0.iter_mut().zip(block.samples) {
             *dst = sample.to_le_bytes();
