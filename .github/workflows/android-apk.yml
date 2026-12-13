@@ -37,13 +37,17 @@ jobs:
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-          if [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "$ANDROID_NDK_LATEST_HOME" ]]; then
+          if [[ -d "${ANDROID_NDK_ROOT:-}" ]]; then
+            NDK_PATH="$ANDROID_NDK_ROOT"
+          elif [[ -d "${ANDROID_NDK_LATEST_HOME:-}" ]]; then
             NDK_PATH="$ANDROID_NDK_LATEST_HOME"
           else
             NDK_PATH="$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
           fi
 
           test -d "$NDK_PATH"
+          echo "ANDROID_NDK=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
           echo "NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
       - uses: gradle/actions/setup-gradle@v4
@@ -60,7 +64,7 @@ jobs:
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
-          cargo ndk -t arm64-v8a -p 27 -o "$GITHUB_WORKSPACE/$JNI" build --release --lib
+          cargo ndk -t arm64-v8a --platform 27 -o "$GITHUB_WORKSPACE/$JNI" build --release --lib
       - name: Generate Kotlin from the packaged library
         working-directory: crates/miclink-android-core
         run: |
