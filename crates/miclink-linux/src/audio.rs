@@ -1,0 +1,191 @@
+use super::SAMPLES;
+use pipewire as pw;
+use pw::{
+    properties::properties,
+    spa,
+    stream::{Stream, StreamBox, StreamFlags, StreamState},
+};
+use ringbuf::{traits::Consumer, HeapCons};
+use std::{
+    cell::RefCell,
+    error::Error,
+    io,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+#[derive(Default)]
+pub struct Shared {
+    pub session_start: AtomicU64,
+    pub underruns: AtomicU64,
+    pub missing_buffers: AtomicU64,
+    pub overruns: AtomicU64,
+    pub gaps: AtomicU64,
+}
+
+pub struct Output {
+    pcm: HeapCons<i16>,
+    consumed: u64,
+    stats: Arc<Shared>,
+}
+
+impl Output {
+    pub fn new(pcm: HeapCons<i16>, stats: Arc<Shared>) -> Self {
+        Self {
+            pcm,
+            consumed: 0,
+            stats,
+        }
+    }
+
+    fn fill(&mut self, out: &mut [u8]) {
+        let stale = self
+            .stats
+            .session_start
+            .load(Ordering::Acquire)
+            .saturating_sub(self.consumed);
+        self.consumed += self.pcm.skip(stale as usize) as u64;
+        let mut scratch = [0; SAMPLES];
+        let mut filled = 0;
+        for chunk in out.chunks_mut(2 * SAMPLES) {
+            let count = self.pcm.pop_slice(&mut scratch[..chunk.len() / 2]);
+            for (dst, sample) in chunk.chunks_exact_mut(2).zip(&scratch[..count]) {
+                dst.copy_from_slice(&sample.to_le_bytes());
+            }
+            filled += count * 2;
+            if count * 2 < chunk.len() {
+                break;
+            }
+        }
+        self.consumed += (filled / 2) as u64;
+        if filled < out.len() {
+            out[filled..].fill(0);
+            self.stats.underruns.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn process(stream: &Stream, output: &mut Output) {
+    let Some(mut buffer) = stream.dequeue_buffer() else {
+        output.stats.missing_buffers.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let requested = buffer.requested();
+    let Some(data) = buffer.datas_mut().first_mut() else {
+        output.stats.missing_buffers.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let size = if let Some(dst) = data.data() {
+        let capacity = dst.len() / 2;
+        let frames = if requested == 0 {
+            capacity
+        } else {
+            requested.min(capacity as u64) as usize
+        };
+        output.fill(&mut dst[..frames * 2]);
+        frames * 2
+    } else {
+        output.stats.missing_buffers.fetch_add(1, Ordering::Relaxed);
+        0
+    };
+    let chunk = data.chunk_mut();
+    *chunk.offset_mut() = 0;
+    *chunk.stride_mut() = 2;
+    *chunk.size_mut() = size as u32;
+}
+
+pub fn run(output: Output, commands: pw::channel::Receiver<()>) -> Result<(), Box<dyn Error>> {
+    pw::init();
+    let mainloop = Rc::new(pw::main_loop::MainLoopBox::new(None)?);
+    let context = pw::context::ContextBox::new(mainloop.loop_(), None)?;
+    let core = context.connect(None)?;
+    let quit = mainloop.clone();
+    let _commands = commands.attach(mainloop.loop_(), move |()| quit.quit());
+    let stream = StreamBox::new(
+        &core,
+        "MicLink Virtual Mic",
+        properties! {
+            "media.type" => "Audio", "media.category" => "Capture", "media.class" => "Audio/Source",
+            "node.name" => "miclink.source", "node.description" => "MicLink Virtual Mic",
+            "node.virtual" => "true", "node.always-process" => "true",
+        },
+    )?;
+    let quit = mainloop.clone();
+    let failure = Rc::new(RefCell::new(None));
+    let stream_error = failure.clone();
+    // Register control and RT independently so they never share mutable listener data.
+    let _control = stream
+        .add_local_listener::<()>()
+        .state_changed(move |_, _, _, state| {
+            let msg = match state {
+                StreamState::Error(msg) => msg,
+                StreamState::Unconnected => "PipeWire disconnected".into(),
+                _ => return,
+            };
+            *stream_error.borrow_mut() = Some(msg);
+            quit.quit();
+        })
+        .register()?;
+    let _audio = stream
+        .add_local_listener_with_user_data(output)
+        .process(process)
+        .register()?;
+    let mut format = spa::param::audio::AudioInfoRaw::new();
+    format.set_format(spa::param::audio::AudioFormat::S16LE);
+    format.set_rate(48_000);
+    format.set_channels(1);
+    let mut positions = [0; spa::param::audio::MAX_CHANNELS];
+    positions[0] = spa::sys::SPA_AUDIO_CHANNEL_MONO;
+    format.set_position(positions);
+    let object = spa::pod::Object {
+        type_: spa::sys::SPA_TYPE_OBJECT_Format,
+        id: spa::sys::SPA_PARAM_EnumFormat,
+        properties: format.into(),
+    };
+    let bytes = spa::pod::serialize::PodSerializer::serialize(
+        io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(object),
+    )
+    .map_err(|err| io::Error::other(format!("cannot serialize SPA format: {err:?}")))?
+    .0
+    .into_inner();
+    let pod = spa::pod::Pod::from_bytes(&bytes)
+        .ok_or_else(|| io::Error::other("invalid SPA format pod"))?;
+    stream.connect(
+        spa::utils::Direction::Output,
+        None,
+        StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
+        &mut [pod],
+    )?;
+    mainloop.run();
+    let result = failure.borrow_mut().take();
+    let disconnected = stream.disconnect();
+    if let Some(msg) = result {
+        return Err(io::Error::other(msg).into());
+    }
+    disconnected?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ringbuf::{traits::*, HeapRb};
+
+    #[test]
+    fn reset_and_zero_fill_across_partial_quantum() {
+        let (mut tx, rx) = HeapRb::new(8).split();
+        let stats = Arc::new(Shared::default());
+        let mut output = Output::new(rx, stats.clone());
+        tx.push_slice(&[1, 2, 3]);
+        stats.session_start.store(3, Ordering::Release);
+        tx.push_slice(&[-2, 513]);
+        let mut out = [255; 8];
+        output.fill(&mut out);
+        assert_eq!(out, [254, 255, 1, 2, 0, 0, 0, 0]);
+        assert_eq!(stats.underruns.load(Ordering::Relaxed), 1);
+    }
+}
