@@ -1,74 +1,98 @@
 # MicLink
 
-## Bluetooth Classic
+MicLink convierte el micrófono de tu teléfono Android en una entrada de
+audio para Linux. Conecta el teléfono por USB o Bluetooth Classic y
+selecciona **MicLink Virtual Mic** en Discord, OBS o tu aplicación de audio.
 
-Empareja el teléfono y el equipo Linux desde los ajustes del sistema.
-Con BlueZ y PipeWire activos, detén cualquier otra instancia de MicLink
-(incluido el servicio USB si está habilitado) y ejecuta:
+## Descarga e instalación
 
-```sh
-miclink-linux bt
-```
+Descarga ambos archivos desde la [última versión de MicLink](../../releases/latest).
+La publicación incluye `SHA256SUMS.txt` para comprobar las descargas con
+`sha256sum -c SHA256SUMS.txt` desde la carpeta que contiene ambos archivos.
 
-En Android selecciona **Bluetooth**, concede el permiso de dispositivos
-cercanos si se solicita, elige el equipo emparejado y pulsa **Iniciar**.
-Concede acceso al micrófono. En Linux elige **MicLink Virtual Mic** o
-usa `miclink-linux bt --set-default` con `pactl`.
+### Linux
 
-El servidor admite un teléfono emparejado a la vez. Android resuelve el
-canal RFCOMM mediante SDP y reintenta la conexión tras un corte, con esperas
-de 250 ms a 5 s. El nodo `miclink.source` entrega silencio mientras espera.
-**Detener** cancela los reintentos. Ctrl+C o SIGTERM cierran el perfil en Linux.
-Ambos modos envían PCM S16LE mono a 48 kHz en tramas de 10 ms (98 700 bytes/s
-incluidas las cabeceras). Si hay cortes, comprueba los contadores y la
-estabilidad del enlace.
+El paquete precompilado es para **Linux x86_64** y se genera en Ubuntu 24.04.
+Necesitas PipeWire y un gestor de sesión como WirePlumber. Instala `adb` para
+usar USB o activa BlueZ y un adaptador Bluetooth Classic para usar Bluetooth.
 
-## USB
-
-Requiere PipeWire, un gestor de sesión y `adb` en el PATH. Conecta un solo
-teléfono por USB, activa la depuración y autoriza el equipo. Descarga y
-descomprime el artefacto **miclink-linux-x86_64** de GitHub Actions
-(Ubuntu 24.04). Desde el directorio del binario ejecuta
+Extrae el archivo y ejecuta el instalador dentro del directorio extraído.
+Sustituye `v0.1.0` por la versión que descargaste.
 
 ```sh
-install -Dm755 miclink-linux ~/.local/bin/miclink-linux
-~/.local/bin/miclink-linux usb
+tar -xzf miclink-linux-v0.1.0-x86_64-linux-gnu.tar.gz
+cd miclink-linux-v0.1.0-x86_64-linux-gnu
+./install.sh
 ```
 
-Para compilar desde la raíz con Rust estable, Clang, libclang, mold,
-pkg-config y las cabeceras de PipeWire y D-Bus (`libdbus-1-dev`) usa
+El instalador copia el binario a `~/.local/bin/miclink-linux`.
 
-```sh
-CARGO_BUILD_JOBS=2 cargo check
-CARGO_BUILD_JOBS=2 cargo build --release --locked -p miclink-linux
-install -Dm755 target/release/miclink-linux ~/.local/bin/miclink-linux
-```
+### Android
 
-En Android deja `127.0.0.1` y el puerto `5550`, pulsa **Iniciar** y concede
-el permiso de micrófono. Para cambiar el puerto usa por ejemplo
-`miclink-linux usb --port 6000` y escribe el mismo valor en Android.
-Selecciona **MicLink Virtual Mic** en Discord. La opción `--set-default`
-requiere `pactl` y PipeWire Pulse. Cambia la entrada de la sesión y no
-restaura la anterior al salir.
+1. Abre `miclink-android-<tag>-arm64-v8a.apk` en un teléfono **ARM64 con Android 8.1 o posterior**. Si el sistema lo pide, permite al navegador o gestor de archivos instalar este APK.
+2. Abre MicLink y concede el permiso de micrófono al iniciar la transmisión.
+3. En **Ajustes → Aplicaciones → MicLink → Batería**, selecciona **Sin restricciones** o desactiva la optimización de batería para MicLink. El nombre del ajuste varía según el teléfono.
 
-El proceso conserva el nodo y entrega silencio sin teléfono. Los underruns
-incluyen esos intervalos sin señal. Al reconectar usa el mismo teléfono.
-Para cambiar de dispositivo reinicia el proceso. Ctrl+C o SIGTERM retiran
-la regla creada si el teléfono sigue accesible. Si ya existe una regla
-hacia otro puerto, revísala con `adb -d reverse --list`.
+Las actualizaciones requieren la misma firma. Si instalaste un APK de
+depuración con otra firma, Android pedirá desinstalarlo antes de instalar
+el APK de la Release.
 
-## Inicio automático por USB
+## Usar MicLink
 
-Detén primero la instancia manual. Desde la raíz del repositorio ejecuta
+### USB
+
+1. Activa la **depuración USB** en las opciones para desarrolladores. Conecta el teléfono con un cable de datos y autoriza el equipo en Android.
+2. Ejecuta en Linux:
+
+   ```sh
+   ~/.local/bin/miclink-linux usb
+   ```
+
+3. En MicLink selecciona **USB**, deja `127.0.0.1` y el puerto `5550` y pulsa **Iniciar**. Si cambias el puerto con `--port`, usa el mismo valor en el teléfono.
+
+### Bluetooth Classic
+
+1. Empareja el teléfono y el equipo Linux desde los ajustes del sistema.
+2. Ejecuta en Linux:
+
+   ```sh
+   ~/.local/bin/miclink-linux bt
+   ```
+
+3. En MicLink selecciona **Bluetooth**, concede acceso a dispositivos cercanos si se solicita, elige el equipo emparejado y pulsa **Iniciar**.
+
+En ambos modos, selecciona **MicLink Virtual Mic** como entrada de audio.
+Con PipeWire Pulse y `pactl` puedes añadir `--set-default` al comando para
+convertirla en la entrada predeterminada. La fuente entrega silencio mientras
+espera una conexión y permanece disponible si el teléfono se desconecta.
+Pulsa **Detener** en Android o **Ctrl+C** en Linux para cerrar la sesión.
+
+### Inicio automático por USB
+
+Detén la instancia manual y ejecuta esto desde el directorio extraído:
 
 ```sh
 install -Dm644 systemd/miclink-linux.service ~/.config/systemd/user/miclink-linux.service
 systemctl --user daemon-reload
 systemctl --user enable --now miclink-linux.service
-journalctl --user -fu miclink-linux.service
 ```
 
-Para detener y desactivar usa `systemctl --user disable --now miclink-linux.service`.
-Para probar sin teléfono ejecuta `miclink-linux serve` y en otra terminal
-`miclink-linux test-tone`. Detén y reinicia el tono mientras grabas con
-`pw-record --target miclink.source /tmp/miclink.wav` para verificar la recuperación.
+Consulta los registros con `journalctl --user -fu miclink-linux.service`.
+Para detener y desactivar el servicio ejecuta
+`systemctl --user disable --now miclink-linux.service` antes de cambiar a Bluetooth.
+
+## Publicar una versión
+
+Configura estos secretos en **Settings → Secrets and variables → Actions**:
+
+- `ANDROID_KEYSTORE_BASE64` con el archivo del keystore codificado en Base64.
+- `ANDROID_KEYSTORE_PASSWORD` con la contraseña del keystore.
+- `ANDROID_KEY_ALIAS` con el alias de la clave.
+- `ANDROID_KEY_PASSWORD` con la contraseña de la clave.
+
+Conserva la misma clave para que Android pueda actualizar instalaciones
+existentes. Al subir un tag estable como `v0.1.0`, GitHub Actions construye,
+verifica y publica el APK firmado y el paquete Linux. El workflow también
+permite publicar un tag existente manualmente. Si dejas el campo **tag**
+vacío, genera artefactos de prueba para la revisión elegida y omite la
+publicación. La compilación de prueba también requiere los secretos de firma.

@@ -82,7 +82,7 @@ class MiclinkService : Service() {
             val show = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), pendingFlags)
             val notification = Notification.Builder(this, CHANNEL)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentTitle("MicLink")
+                .setSmallIcon(R.drawable.ic_stat_mic).setContentTitle("MicLink")
                 .setContentText("Servicio de micrófono activo").setOngoing(true)
                 .setContentIntent(show).addAction(android.R.drawable.ic_media_pause, "Detener", stop).build()
             if (Build.VERSION.SDK_INT >= 30) {

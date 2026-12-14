@@ -1,0 +1,225 @@
+name: MicLink Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag existente para publicar. Dejar vacío para compilar y probar.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: miclink-release-${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || github.ref }}
+
+env:
+  CARGO_BUILD_JOBS: "2"
+  RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || 'v0.1.0' }}
+  VERSION_PATTERN: '^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$'
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+      - name: Validar versión
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ $VERSION_PATTERN ]]; then
+            echo "::error::Usa un tag estable vMAJOR.MINOR.PATCH con componentes de 0 a 999"
+            exit 1
+          fi
+      - name: Instalar dependencias Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev mold pkg-config libpipewire-0.3-dev libdbus-1-dev
+          rustup update stable
+          rustup default stable
+          rustup component add clippy
+      - run: cargo check --locked
+      - run: cargo clippy --locked --workspace -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release -p miclink-linux
+      - name: Empaquetar cliente Linux
+        run: |
+          package="$RUNNER_TEMP/miclink-linux-$RELEASE_TAG-x86_64-linux-gnu"
+          install -Dm755 target/release/miclink-linux "$package/miclink-linux"
+          install -Dm755 scripts/install.sh "$package/install.sh"
+          install -Dm644 systemd/miclink-linux.service "$package/systemd/miclink-linux.service"
+          mkdir -p dist
+          tar -czf "dist/$(basename "$package").tar.gz" -C "$RUNNER_TEMP" "$(basename "$package")"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: miclink-linux
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-android:
+    runs-on: ubuntu-24.04
+    env:
+      JNI: android-app/app/src/main/jniLibs
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+      - name: Preparar versión Android
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ $VERSION_PATTERN ]]; then
+            echo "::error::Usa un tag estable vMAJOR.MINOR.PATCH con componentes de 0 a 999"
+            exit 1
+          fi
+          version_code=$(( 10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[3]} + 1 ))
+          {
+            printf 'MICLINK_VERSION_NAME=%s\n' "${RELEASE_TAG#v}"
+            printf 'MICLINK_VERSION_CODE=%s\n' "$version_code"
+          } >> "$GITHUB_ENV"
+      - name: Verificar secretos de firma
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=0
+          for secret in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!secret}" ]]; then
+              echo "::error::Configura el secreto $secret en Settings → Secrets and variables → Actions"
+              missing=1
+            fi
+          done
+          exit "$missing"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Configurar Android SDK y NDK del runner
+        shell: bash
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)"
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+          if [[ -d "${ANDROID_NDK_ROOT:-}" ]]; then
+            NDK_PATH="$ANDROID_NDK_ROOT"
+          elif [[ -d "${ANDROID_NDK_LATEST_HOME:-}" ]]; then
+            NDK_PATH="$ANDROID_NDK_LATEST_HOME"
+          else
+            NDK_PATH="$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          fi
+
+          test -d "$NDK_PATH"
+          echo "ANDROID_NDK=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Install Rust toolchain for Android
+        run: |
+          rustup target add aarch64-linux-android
+          sudo apt-get update
+          sudo apt-get install -y clang mold gawk
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Compile arm64-v8a
+        working-directory: crates/miclink-android-core
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: |
+          cargo ndk -t arm64-v8a --platform 27 -o "$GITHUB_WORKSPACE/$JNI" build --locked --release --lib
+      - name: Generate Kotlin from the packaged library
+        working-directory: crates/miclink-android-core
+        run: |
+          cargo build --locked --features bindgen --bin uniffi-bindgen --target-dir "$RUNNER_TEMP/bindgen"
+          export UNIFFI_BINDGEN="$RUNNER_TEMP/bindgen/debug/uniffi-bindgen"
+          bash "$GITHUB_WORKSPACE/.agents/skills/android-rust-uniffi/scripts/gen-uniffi-kotlin.sh" \
+            "$GITHUB_WORKSPACE/$JNI/arm64-v8a/libmiclink_android_core.so" \
+            "$GITHUB_WORKSPACE/android-app/app/src/main/java"
+      - name: Firmar y empaquetar APK release
+        working-directory: android-app
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          MICLINK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          MICLINK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          MICLINK_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          umask 077
+          MICLINK_KEYSTORE_PATH="$(mktemp "$RUNNER_TEMP/miclink-keystore.XXXXXXXX")"
+          export MICLINK_KEYSTORE_PATH
+          trap 'rm -f -- "$MICLINK_KEYSTORE_PATH"' EXIT
+          if ! printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$MICLINK_KEYSTORE_PATH"; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 debe contener el keystore codificado en Base64"
+            exit 1
+          fi
+          unset ANDROID_KEYSTORE_BASE64
+          gradle --no-daemon assembleRelease \
+            "-PmiclinkVersionName=$MICLINK_VERSION_NAME" \
+            "-PmiclinkVersionCode=$MICLINK_VERSION_CODE"
+      - name: Check packaged native libraries and 16 KB alignment
+        run: |
+          apk=android-app/app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
+          unpacked="$RUNNER_TEMP/miclink-apk"
+          unzip -q "$apk" 'lib/*' -d "$unpacked"
+          abi="$unpacked/lib/arm64-v8a"
+          test -f "$abi/libmiclink_android_core.so"
+          test -f "$abi/libjnidispatch.so"
+          test "$(ls -A "$unpacked/lib")" = arm64-v8a
+          for lib in "$abi"/*.so; do
+            "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -lW "$lib" |
+              gawk '$1 == "LOAD" { count++; if (strtonum($NF) < 16384) bad=1 } END { exit (!count || bad) }'
+          done
+      - name: Preparar APK para publicación
+        run: |
+          mkdir -p dist
+          install -m644 android-app/app/build/outputs/apk/release/app-release.apk \
+            "dist/miclink-android-$RELEASE_TAG-arm64-v8a.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: miclink-android
+          path: dist/*.apk
+          if-no-files-found: error
+
+  publish-release:
+    if: github.event_name == 'push' || inputs.tag != ''
+    needs: [build-linux, build-android]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: miclink-*
+          merge-multiple: true
+          path: dist
+      - name: Generar checksums y publicar
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          linux="miclink-linux-$RELEASE_TAG-x86_64-linux-gnu.tar.gz"
+          android="miclink-android-$RELEASE_TAG-arm64-v8a.apk"
+          sha256sum "$linux" "$android" > SHA256SUMS.txt
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$linux" "$android" SHA256SUMS.txt --clobber
+          else
+            gh release create "$RELEASE_TAG" "$linux" "$android" SHA256SUMS.txt \
+              --verify-tag --generate-notes
+          fi
