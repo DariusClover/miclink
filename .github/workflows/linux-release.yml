@@ -18,7 +18,7 @@ jobs:
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libclang-dev mold pkg-config libpipewire-0.3-dev
+          sudo apt-get install -y clang libclang-dev mold pkg-config libpipewire-0.3-dev libdbus-1-dev
           rustup update stable
           rustup default stable
           rustup component add clippy

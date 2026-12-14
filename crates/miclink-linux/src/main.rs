@@ -1,4 +1,5 @@
 mod audio;
+mod bluetooth;
 mod server;
 mod tone;
 mod usb;
@@ -27,6 +28,8 @@ struct Cli {
 enum Mode {
     /// Detectar un teléfono USB y mantener adb reverse
     Usb,
+    /// Esperar teléfonos emparejados mediante Bluetooth Classic RFCOMM
+    Bt,
     /// Escuchar en localhost sin gestionar ADB
     Serve,
     /// Enviar un tono de 440 Hz a un servidor local
@@ -38,13 +41,19 @@ async fn main() -> io::Result<()> {
     let cli = Cli::parse();
     match cli.command.unwrap_or(Mode::Serve) {
         Mode::TestTone => tone::run(cli.port).await,
-        mode => server::run(cli.port, matches!(mode, Mode::Usb), cli.set_default).await,
+        mode => server::run(cli.port, mode, cli.set_default).await,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bluetooth_options() {
+        let cli = Cli::try_parse_from(["miclink", "bt", "--set-default"]).unwrap();
+        assert!(matches!(cli.command, Some(Mode::Bt)) && cli.set_default);
+    }
 
     #[test]
     fn usb_options() {

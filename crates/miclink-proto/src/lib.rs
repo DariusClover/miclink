@@ -3,6 +3,9 @@ use std::io::{self, Write};
 
 pub mod jitter;
 
+/// MicLink Classic Bluetooth service advertised by Linux via SDP.
+pub const MICLINK_UUID: &str = "e7c43a24-7678-4c1f-b1cc-7b0226502b57";
+
 const MAGIC: &[u8; 4] = b"MLNK";
 const HEADER: usize = 27;
 

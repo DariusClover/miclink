@@ -1,9 +1,11 @@
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex,
+        mpsc::{self, Receiver, SyncSender},
+        Arc, Mutex,
     },
     thread,
+    time::Duration,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -35,7 +37,35 @@ pub enum StartError {
     WorkerUnavailable,
 }
 
-// A single worker owns the socket and the stream until both have been dropped.
+pub(super) enum Transport {
+    Tcp(String, u16),
+    External(SyncSender<Vec<u8>>),
+}
+
+type Chunks = Arc<Mutex<Receiver<Vec<u8>>>>;
+static CHUNKS: Mutex<Option<Chunks>> = Mutex::new(None);
+
+#[uniffi::export]
+pub fn miclink_uuid() -> String {
+    miclink_proto::MICLINK_UUID.to_owned()
+}
+
+#[uniffi::export]
+pub fn start_external_stream() -> Result<(), StartError> {
+    let (tx, rx) = mpsc::sync_channel(8);
+    start(Transport::External(tx), Some(Arc::new(Mutex::new(rx))))
+}
+
+#[uniffi::export]
+pub fn poll_encoded_chunk(timeout_ms: u32) -> Option<Vec<u8>> {
+    // Never hold the lifecycle lock while waiting for the producer.
+    let chunks = CHUNKS.lock().unwrap().clone()?;
+    let receiver = chunks.try_lock().ok()?;
+    receiver
+        .recv_timeout(Duration::from_millis(timeout_ms.into()))
+        .ok()
+}
+
 // Lifecycle transitions are serialized here. The audio callback only sees atomics.
 static STATUS: Mutex<(ConnectionState, Option<String>)> = Mutex::new((ConnectionState::Idle, None));
 pub(super) static CANCEL: AtomicBool = AtomicBool::new(false);
@@ -49,6 +79,10 @@ pub fn start_stream(host: String, port: u16) -> Result<(), StartError> {
     if host.trim().is_empty() || port == 0 {
         return Err(StartError::InvalidEndpoint);
     }
+    start(Transport::Tcp(host, port), None)
+}
+
+fn start(transport: Transport, chunks: Option<Chunks>) -> Result<(), StartError> {
     let mut status = STATUS.lock().unwrap();
     if !matches!(
         status.0,
@@ -64,8 +98,9 @@ pub fn start_stream(host: String, port: u16) -> Result<(), StartError> {
     thread::Builder::new()
         .name("miclink-capture".into())
         .spawn(move || {
-            let result = super::capture::run(host.trim(), port);
+            let result = super::capture::run(transport);
             let mut status = STATUS.lock().unwrap();
+            *CHUNKS.lock().unwrap() = None;
             *status = if CANCEL.load(Ordering::Acquire) {
                 (ConnectionState::Idle, None)
             } else {
@@ -76,6 +111,7 @@ pub fn start_stream(host: String, port: u16) -> Result<(), StartError> {
             };
         })
         .map_err(|_| StartError::WorkerUnavailable)?;
+    *CHUNKS.lock().unwrap() = chunks;
     *status = (ConnectionState::Connecting, None);
     Ok(())
 }
@@ -102,6 +138,7 @@ pub fn stop_stream() {
         ConnectionState::Connecting | ConnectionState::Streaming
     ) {
         status.0 = ConnectionState::Stopping;
+        *CHUNKS.lock().unwrap() = None;
         CANCEL.store(true, Ordering::Release);
     }
 }

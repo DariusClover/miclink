@@ -1,4 +1,4 @@
-use super::{audio, usb, Block, INTERVAL, SAMPLES};
+use super::{audio, bluetooth, usb, Block, Mode, INTERVAL, SAMPLES};
 use miclink_proto::{
     jitter::{Insert, Jitter},
     Decoder, Format,
@@ -12,17 +12,24 @@ use std::{
 };
 use tokio::{
     io::AsyncReadExt,
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     signal::unix::{signal, SignalKind},
     sync::oneshot,
     time,
 };
 
-pub async fn run(port: u16, manage_usb: bool, set_default: bool) -> io::Result<()> {
+pub async fn run(port: u16, mode: Mode, set_default: bool) -> io::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
-    eprintln!("MicLink Virtual Mic · 127.0.0.1:{port}");
+    let manage_usb = matches!(mode, Mode::Usb);
+    let (listener, transport) = if matches!(mode, Mode::Bt) {
+        eprintln!("MicLink Virtual Mic · miclink.source · Bluetooth Classic");
+        (None, "RFCOMM")
+    } else {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+        eprintln!("MicLink Virtual Mic · 127.0.0.1:{port}");
+        (Some(listener), "TCP")
+    };
     let (producer, consumer) = HeapRb::<i16>::new(8 * SAMPLES).split();
     let stats = Arc::new(audio::Shared::default());
     let output = audio::Output::new(consumer, stats.clone());
@@ -37,15 +44,31 @@ pub async fn run(port: u16, manage_usb: bool, set_default: bool) -> io::Result<(
         })?;
     let (stop, cancel) = oneshot::channel();
     let monitor = manage_usb.then(|| tokio::spawn(usb::monitor(port, cancel)));
+    let mut input = Input {
+        producer,
+        written: 0,
+        stats: &stats,
+    };
     let result = tokio::select! {
-        r = accept(listener, producer, &stats) => r,
+        r = async {
+            match listener {
+                Some(tcp) => loop {
+                    input.receive(tcp.accept().await?.0).await;
+                },
+                None => bluetooth::listen(&mut input).await,
+            }
+        } => r,
         _ = interrupt.recv() => Ok(()),
         _ = terminate.recv() => Ok(()),
-        _ = report(&stats) => Ok(()),
+        _ = report(&stats, transport) => Ok(()),
         _ = select_default(), if set_default => Ok(()),
         _ = stopped => Ok(()),
     };
     let _ = quit.send(());
+    if matches!(mode, Mode::Bt) {
+        // ProfileHandle schedules UnregisterProfile on the Tokio runtime on drop.
+        tokio::task::yield_now().await;
+    }
     let _ = stop.send(());
     if let Some(task) = monitor {
         task.await?;
@@ -80,7 +103,7 @@ async fn select_default() {
     std::future::pending::<()>().await;
 }
 
-async fn report(stats: &audio::Shared) {
+async fn report(stats: &audio::Shared, transport: &str) {
     loop {
         time::sleep(time::Duration::from_secs(5)).await;
         let state = if stats.connected.load(Ordering::Relaxed) {
@@ -89,7 +112,7 @@ async fn report(stats: &audio::Shared) {
             "esperando"
         };
         eprintln!(
-            "TCP {state} · paquetes {} · underruns {} · huecos {} · desbordamientos {}",
+            "{transport} {state} · paquetes {} · underruns {} · huecos {} · desbordamientos {}",
             stats.packets.load(Ordering::Relaxed),
             stats.underruns.load(Ordering::Relaxed),
             stats.gaps.load(Ordering::Relaxed),
@@ -98,27 +121,34 @@ async fn report(stats: &audio::Shared) {
     }
 }
 
-async fn accept(
-    listener: TcpListener,
-    mut producer: HeapProd<i16>,
-    stats: &audio::Shared,
-) -> io::Result<()> {
-    let mut written = 0u64;
-    loop {
-        let (socket, _) = listener.accept().await?;
-        // Only the RT consumer may advance its read index.
-        stats.session_start.store(written, Ordering::Release);
-        stats.connected.store(true, Ordering::Relaxed);
-        if let Err(err) = session(socket, &mut producer, &mut written, stats).await {
+pub struct Input<'a> {
+    producer: HeapProd<i16>,
+    written: u64,
+    stats: &'a audio::Shared,
+}
+
+impl Input<'_> {
+    pub async fn receive(&mut self, socket: impl tokio::io::AsyncRead + Unpin) {
+        self.stats
+            .session_start
+            .store(self.written, Ordering::Release);
+        self.stats.connected.store(true, Ordering::Relaxed);
+        if let Err(err) = session(socket, &mut self.producer, &mut self.written, self.stats).await {
             eprintln!("MicLink session ended: {err}");
         }
-        stats.connected.store(false, Ordering::Relaxed);
-        stats.session_start.store(written, Ordering::Release);
+        self.disconnect();
+    }
+
+    pub fn disconnect(&self) {
+        self.stats.connected.store(false, Ordering::Relaxed);
+        self.stats
+            .session_start
+            .store(self.written, Ordering::Release);
     }
 }
 
 async fn session(
-    mut socket: TcpStream,
+    mut socket: impl tokio::io::AsyncRead + Unpin,
     producer: &mut HeapProd<i16>,
     written: &mut u64,
     stats: &audio::Shared,
@@ -171,6 +201,55 @@ async fn session(
         }
         if eof && jitter.is_empty() {
             return decoder.finish();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use miclink_proto::Frame;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn fragmented_reconnect_resets_decoder_and_sequence() {
+        let stats = audio::Shared::default();
+        let (producer, mut consumer) = HeapRb::<i16>::new(8 * SAMPLES).split();
+        let mut input = Input {
+            producer,
+            written: 0,
+            stats: &stats,
+        };
+        let mut frame = Vec::new();
+        Frame {
+            seq: 0,
+            timestamp_us: 0,
+            format: Format::MONO_48K,
+            pcm: &[1; SAMPLES * 2],
+        }
+        .encode(&mut frame)
+        .unwrap();
+
+        input.receive(&frame[..17]).await;
+        assert_eq!(stats.packets.load(Ordering::Relaxed), 0);
+        for count in 1..=2 {
+            let (mut writer, socket) = tokio::io::duplex(13);
+            tokio::join!(
+                async {
+                    writer.write_all(&frame).await.unwrap();
+                    writer.shutdown().await.unwrap();
+                },
+                input.receive(socket)
+            );
+            assert!(!stats.connected.load(Ordering::Relaxed));
+            assert_eq!(stats.packets.load(Ordering::Relaxed), count);
+            assert_eq!(
+                stats.session_start.load(Ordering::Acquire),
+                count * SAMPLES as u64
+            );
+            let mut samples = [0; SAMPLES];
+            assert_eq!(consumer.pop_slice(&mut samples), SAMPLES);
+            assert_eq!(samples, [257; SAMPLES]);
         }
     }
 }

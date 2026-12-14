@@ -1,5 +1,5 @@
 use crate::session::{
-    mark_streaming, retrying, AUDIO_RESTARTS, CANCEL, OVERRUNS, PACKETS, TCP_RECONNECTS,
+    mark_streaming, retrying, Transport, AUDIO_RESTARTS, CANCEL, OVERRUNS, PACKETS, TCP_RECONNECTS,
 };
 use miclink_proto::{Format, Frame};
 use oboe::{
@@ -77,13 +77,14 @@ fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
     Err(error)
 }
 
-pub(super) fn run(host: &str, port: u16) -> io::Result<()> {
+pub(super) fn run(transport: Transport) -> io::Result<()> {
     let mut delay_ms = 200;
     let mut connected = false;
+    let mut origin = None;
     let mut captured = false;
     while !CANCEL.load(Ordering::Acquire) {
         let before = PACKETS.load(Ordering::Relaxed);
-        match attempt(host, port, &mut connected, &mut captured) {
+        match attempt(&transport, &mut connected, &mut captured, &mut origin) {
             Ok(()) => break,
             Err(error) => retrying(&error),
         }
@@ -101,16 +102,27 @@ pub(super) fn run(host: &str, port: u16) -> io::Result<()> {
     Ok(())
 }
 
-// Reopen both ends together. A fresh TCP session resets Linux playout when
-// the new AAudio callback starts its sample clock at zero.
-fn attempt(host: &str, port: u16, connected: &mut bool, captured: &mut bool) -> io::Result<()> {
-    let mut socket = connect(host, port)?;
-    if *connected {
-        TCP_RECONNECTS.fetch_add(1, Ordering::Relaxed);
-    }
-    *connected = true;
-    socket.set_nodelay(true)?;
-    socket.set_write_timeout(Some(Duration::from_millis(500)))?;
+fn attempt(
+    transport: &Transport,
+    connected: &mut bool,
+    captured: &mut bool,
+    origin: &mut Option<Instant>,
+) -> io::Result<()> {
+    let mut socket = match transport {
+        Transport::Tcp(host, port) => {
+            let socket = connect(host.trim(), *port)?;
+            if *connected {
+                TCP_RECONNECTS.fetch_add(1, Ordering::Relaxed);
+            }
+            *connected = true;
+            socket.set_nodelay(true)?;
+            socket.set_write_timeout(Some(Duration::from_millis(500)))?;
+            // Only TCP opens a new transport session on AAudio restart.
+            *origin = None;
+            Some(socket)
+        }
+        Transport::External(_) => None,
+    };
     if CANCEL.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -119,7 +131,9 @@ fn attempt(host: &str, port: u16, connected: &mut bool, captured: &mut bool) -> 
     let callback = Capture {
         producer,
         block: Block {
-            index: 0,
+            // Linux keeps ticking during external AAudio retries. Account for
+            // the silent intervals so resumed blocks are not permanently late.
+            index: origin.map_or(0, |start| (start.elapsed().as_millis() / 10) as u64),
             samples: [0; SAMPLES],
         },
         used: 0,
@@ -137,6 +151,7 @@ fn attempt(host: &str, port: u16, connected: &mut bool, captured: &mut bool) -> 
     stream
         .start()
         .map_err(|e| io::Error::other(format!("AAudio start: {e:?}")))?;
+    origin.get_or_insert_with(Instant::now);
     if *captured {
         AUDIO_RESTARTS.fetch_add(1, Ordering::Relaxed);
     }
@@ -172,7 +187,17 @@ fn attempt(host: &str, port: u16, connected: &mut bool, captured: &mut bool) -> 
             pcm: &pcm,
         }
         .encode(&mut wire)?;
-        socket.write_all(&wire)?;
+        if let Some(socket) = &mut socket {
+            socket.write_all(&wire)?;
+        } else if let Transport::External(tx) = transport {
+            match tx.try_send(wire.clone()) {
+                Ok(()) => (),
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    OVERRUNS.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return Ok(()),
+            }
+        }
         PACKETS.fetch_add(1, Ordering::Relaxed);
     }
     Ok(())

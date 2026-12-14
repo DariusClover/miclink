@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
@@ -23,6 +24,8 @@ import org.miclink.core.stopStream
 class MiclinkService : Service() {
     companion object {
         const val STOP = "org.miclink.app.STOP"
+        var sender: BluetoothSender? = null
+            private set
         private const val CHANNEL = "microphone"
     }
 
@@ -40,6 +43,7 @@ class MiclinkService : Service() {
     }
 
     private fun stopCapture() {
+        sender?.cancel()
         updateWakeLock(false)
         if (started) stopStream()
     }
@@ -47,6 +51,13 @@ class MiclinkService : Service() {
     private val monitor = object : Runnable {
         override fun run() {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) stopCapture()
+            sender?.let {
+                if (Build.VERSION.SDK_INT >= 31 &&
+                    checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+                ) stopCapture()
+                if (it.isAlive) handler.postDelayed(this, 250) else stopSelf()
+                return
+            }
             val state = getStats().connectionState
             updateWakeLock(state == ConnectionState.STREAMING)
             when (state) {
@@ -79,10 +90,24 @@ class MiclinkService : Service() {
             } else {
                 startForeground(1, notification)
             }
-            val host = requireNotNull(intent.getStringExtra("host"))
-            val port = intent.getIntExtra("port", 0)
-            require(port in 1..65535)
-            startStream(host, port.toUShort())
+            val address = intent.getStringExtra("address")
+            if (address != null) {
+                val adapter = requireNotNull(getSystemService(BluetoothManager::class.java)?.adapter)
+                val device = adapter.bondedDevices.first { it.address == address }
+                val worker = BluetoothSender(device) { error ->
+                    handler.post {
+                        Toast.makeText(this, error.message ?: "Error Bluetooth", Toast.LENGTH_LONG).show()
+                    }
+                }
+                sender = worker
+                updateWakeLock(true)
+                worker.start()
+            } else {
+                val host = requireNotNull(intent.getStringExtra("host"))
+                val port = intent.getIntExtra("port", 0)
+                require(port in 1..65535)
+                startStream(host, port.toUShort())
+            }
             started = true
             handler.post(monitor)
         } catch (e: Exception) {
@@ -95,6 +120,7 @@ class MiclinkService : Service() {
     override fun onDestroy() {
         handler.removeCallbacks(monitor)
         stopCapture()
+        sender = null
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }

@@ -37,3 +37,8 @@ Para reducir los errores HTTP 429 de Maven Central en runners de GitHub Actions,
 - Si trabajas en captura Android, UniFFI, Kotlin o el servicio de micrófono, entonces usa `$android-rust-uniffi`.
 - Si trabajas en ADB, RFCOMM/SPP, emparejamiento o reconexión, entonces usa `$linux-transport-adb-bluez`.
 - Si cambias la política de compilación Linux, el enlazador o el pipeline de CI, entonces usa `$low-ram-rust-ci`.
+
+El servicio RFCOMM de MicLink usa el UUID v4 fijo
+`e7c43a24-7678-4c1f-b1cc-7b0226502b57` de `miclink_proto::MICLINK_UUID`.
+Linux anuncia el servicio y Android consulta el UUID mediante UniFFI.
+Ambos transportes usan PCM S16LE mono a 48 kHz, igual que PipeWire.

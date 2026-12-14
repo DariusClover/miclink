@@ -1,4 +1,29 @@
-# MicLink por USB
+# MicLink
+
+## Bluetooth Classic
+
+Empareja el teléfono y el equipo Linux desde los ajustes del sistema.
+Con BlueZ y PipeWire activos, detén cualquier otra instancia de MicLink
+(incluido el servicio USB si está habilitado) y ejecuta:
+
+```sh
+miclink-linux bt
+```
+
+En Android selecciona **Bluetooth**, concede el permiso de dispositivos
+cercanos si se solicita, elige el equipo emparejado y pulsa **Iniciar**.
+Concede acceso al micrófono. En Linux elige **MicLink Virtual Mic** o
+usa `miclink-linux bt --set-default` con `pactl`.
+
+El servidor admite un teléfono emparejado a la vez. Android resuelve el
+canal RFCOMM mediante SDP y reintenta la conexión tras un corte, con esperas
+de 250 ms a 5 s. El nodo `miclink.source` entrega silencio mientras espera.
+**Detener** cancela los reintentos. Ctrl+C o SIGTERM cierran el perfil en Linux.
+Ambos modos envían PCM S16LE mono a 48 kHz en tramas de 10 ms (98 700 bytes/s
+incluidas las cabeceras). Si hay cortes, comprueba los contadores y la
+estabilidad del enlace.
+
+## USB
 
 Requiere PipeWire, un gestor de sesión y `adb` en el PATH. Conecta un solo
 teléfono por USB, activa la depuración y autoriza el equipo. Descarga y
@@ -11,7 +36,7 @@ install -Dm755 miclink-linux ~/.local/bin/miclink-linux
 ```
 
 Para compilar desde la raíz con Rust estable, Clang, libclang, mold,
-pkg-config y las cabeceras de PipeWire usa
+pkg-config y las cabeceras de PipeWire y D-Bus (`libdbus-1-dev`) usa
 
 ```sh
 CARGO_BUILD_JOBS=2 cargo check
@@ -32,7 +57,7 @@ Para cambiar de dispositivo reinicia el proceso. Ctrl+C o SIGTERM retiran
 la regla creada si el teléfono sigue accesible. Si ya existe una regla
 hacia otro puerto, revísala con `adb -d reverse --list`.
 
-## Inicio automático
+## Inicio automático por USB
 
 Detén primero la instancia manual. Desde la raíz del repositorio ejecuta
 
