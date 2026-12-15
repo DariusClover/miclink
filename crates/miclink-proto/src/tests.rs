@@ -1,3 +1,10 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "test fixtures and assertions"
+)]
+
 use super::jitter::{Insert, Jitter};
 use super::*;
 use std::time::{Duration, Instant};
@@ -59,25 +66,41 @@ fn golden_header_and_truncation() {
 }
 
 #[test]
-fn resync_corrupt_headers_and_concatenation() {
-    let b = wire(Format::MONO_48K);
-    for field in [0, 4, 17, 21, 22, 23] {
-        let mut bad = b.clone();
+fn corrupt_header_ends_session_before_payload_or_resync() {
+    let good = wire(Format::MONO_48K);
+    let mut cases = Vec::new();
+    for field in [0, 4, 17, 21, 22] {
+        let mut bad = good[..HEADER].to_vec();
         bad[field] ^= 255;
-        if field == 23 {
-            bad[23..27].fill(255);
-        }
-        let stream = [b"MMLN", bad.as_slice(), b"ML", &b, &b].concat();
-        for size in [1, 3, 27, 359, 8192] {
-            let mut d = Decoder::new(None);
-            let mut count = 0;
-            for part in stream.chunks(size) {
-                d.feed(part, |_| count += 1).unwrap();
-            }
-            assert_eq!(count, 2);
-            d.finish().unwrap();
-        }
+        cases.push(bad);
     }
+    for len in [0, 1, 959, 961, 1920, 1921, u32::MAX] {
+        let mut bad = good[..HEADER].to_vec();
+        bad[23..].copy_from_slice(&len.to_le_bytes());
+        cases.push(bad);
+    }
+    for bad in cases {
+        for cut in 0..HEADER {
+            let mut d = Decoder::new(None);
+            d.feed(&bad[..cut], |_| panic!()).unwrap();
+            let err = d.feed(&bad[cut..], |_| panic!()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        let mut d = Decoder::new(None);
+        let input = [bad.as_slice(), &good].concat();
+        assert!(d.feed(&input, |_| panic!()).is_err());
+    }
+}
+
+#[test]
+fn linux_profile_rejects_otherwise_valid_stereo_header() {
+    let stereo = wire(Format {
+        sample_rate: 48_000,
+        channels: 2,
+    });
+    let mut d = Decoder::new(Some(Format::MONO_48K));
+    let err = d.feed(&stereo[..HEADER], |_| panic!()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]
@@ -120,18 +143,16 @@ fn wrap_gaps_duplicates_and_large_jump() {
 
 #[test]
 fn arbitrary_bytes_and_eof_are_independent_of_chunking() {
-    // Reproducible corpus with valid frames embedded among noise and partial headers.
+    // Reproducible valid prefixes followed by arbitrary bytes or a truncated frame.
     let mut seed = 100u32;
     let mut random = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (seed >> 24) as u8
     };
-    for _ in 0..128 {
+    for case in 0..128 {
         let mut bytes = Vec::new();
-        for seq in 0..4 {
-            let noise = random() as usize;
-            bytes.extend((0..noise).map(|_| random()));
-            bytes.extend_from_slice(MAGIC);
+        let valid = case % 5;
+        for seq in 0..valid {
             let mut pcm = [0u8; 960];
             pcm.fill_with(&mut random);
             Frame {
@@ -143,19 +164,27 @@ fn arbitrary_bytes_and_eof_are_independent_of_chunking() {
             .encode(&mut bytes)
             .unwrap();
         }
-        bytes.truncate(bytes.len() - random() as usize);
+        if case % 2 == 0 || valid == 0 {
+            let noise = usize::from(random()) + 1;
+            bytes.extend((0..noise).map(|_| random()));
+        } else {
+            bytes.truncate(bytes.len() - usize::from(random()));
+        }
         let decode = |step| {
             let mut decoder = Decoder::new(None);
             let mut frames = Vec::new();
             for chunk in bytes.chunks(step) {
-                decoder
-                    .feed(chunk, |frame| frames.push((frame.seq, frame.pcm.to_vec())))
-                    .unwrap();
+                if let Err(e) =
+                    decoder.feed(chunk, |frame| frames.push((frame.seq, frame.pcm.to_vec())))
+                {
+                    return (frames, Err(e.kind()));
+                }
             }
-            (frames, decoder.finish().is_ok())
+            (frames, decoder.finish().map_err(|e| e.kind()))
         };
         let reference = decode(bytes.len());
-        assert!(reference.0.len() >= 3);
+        assert!(reference.0.len() >= valid.saturating_sub(1) as usize);
+        assert_eq!(decode(1), reference);
         assert_eq!(decode(random() as usize + 1), reference);
     }
 }

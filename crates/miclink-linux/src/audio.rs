@@ -1,4 +1,3 @@
-use super::SAMPLES;
 use pipewire as pw;
 use pw::{
     properties::properties,
@@ -49,25 +48,21 @@ impl Output {
             .session_start
             .load(Ordering::Acquire)
             .saturating_sub(self.consumed);
-        self.consumed += self.pcm.skip(stale as usize) as u64;
-        let mut scratch = [0; SAMPLES];
-        let mut filled = 0;
-        for chunk in out.chunks_mut(2 * SAMPLES) {
-            let count = self.pcm.pop_slice(&mut scratch[..chunk.len() / 2]);
-            let (samples, _) = chunk.as_chunks_mut::<2>();
-            for (dst, sample) in samples.iter_mut().zip(&scratch[..count]) {
-                *dst = sample.to_le_bytes();
-            }
-            filled += count * 2;
-            if count * 2 < chunk.len() {
-                break;
-            }
-        }
-        self.consumed += (filled / 2) as u64;
-        if filled < out.len() {
-            out[filled..].fill(0);
+        let skipped = self.pcm.skip(usize::try_from(stale).unwrap_or(usize::MAX));
+        self.consumed = self.consumed.saturating_add(skipped as u64);
+
+        // One ring snapshot per quantum. PopIter commits the read cursor on drop.
+        let (samples, tail) = out.as_chunks_mut::<2>();
+        let mut pcm = self.pcm.pop_iter();
+        let count = samples.len().min(pcm.len());
+        if count < samples.len() || !tail.is_empty() {
             self.stats.underruns.fetch_add(1, Ordering::Relaxed);
         }
+        for dst in samples {
+            *dst = pcm.next().unwrap_or_default().to_le_bytes();
+        }
+        tail.fill(0);
+        self.consumed = self.consumed.saturating_add(count as u64);
     }
 }
 
@@ -81,6 +76,11 @@ fn process(stream: &Stream, output: &mut Output) {
         output.stats.missing_buffers.fetch_add(1, Ordering::Relaxed);
         return;
     };
+    // libspa's chunk_mut asserts that the metadata pointer is non-null.
+    if data.as_raw().chunk.is_null() {
+        output.stats.missing_buffers.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let size = if let Some(dst) = data.data() {
         let capacity = dst.len() / 2;
         let frames = if requested == 0 {
@@ -88,8 +88,12 @@ fn process(stream: &Stream, output: &mut Output) {
         } else {
             requested.min(capacity as u64) as usize
         };
-        output.fill(&mut dst[..frames * 2]);
-        frames * 2
+        let Some(out) = dst.get_mut(..frames * 2) else {
+            output.stats.missing_buffers.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        output.fill(out);
+        out.len()
     } else {
         output.stats.missing_buffers.fetch_add(1, Ordering::Relaxed);
         0
@@ -141,7 +145,10 @@ pub fn run(output: Output, commands: pw::channel::Receiver<()>) -> Result<(), Bo
     format.set_rate(48_000);
     format.set_channels(1);
     let mut positions = [0; spa::param::audio::MAX_CHANNELS];
-    positions[0] = spa::sys::SPA_AUDIO_CHANNEL_MONO;
+    let mono = positions
+        .first_mut()
+        .ok_or_else(|| io::Error::other("no SPA audio channels"))?;
+    *mono = spa::sys::SPA_AUDIO_CHANNEL_MONO;
     format.set_position(positions);
     let object = spa::pod::Object {
         type_: spa::sys::SPA_TYPE_OBJECT_Format,

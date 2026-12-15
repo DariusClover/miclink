@@ -53,7 +53,13 @@ pub async fn run(port: u16, mode: Mode, set_default: bool) -> io::Result<()> {
         r = async {
             match listener {
                 Some(tcp) => loop {
-                    input.receive(tcp.accept().await?.0).await;
+                    match tcp.accept().await {
+                        Ok((socket, _)) => input.receive(socket).await,
+                        Err(e) => {
+                            eprintln!("TCP accept: {e}");
+                            time::sleep(time::Duration::from_millis(250)).await;
+                        }
+                    }
                 },
                 None => bluetooth::listen(&mut input).await,
             }
@@ -160,7 +166,7 @@ async fn session(
     timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut started = false;
     let mut eof = false;
-    let mut last_data = Instant::now();
+    let mut last_frame = Instant::now();
     loop {
         tokio::select! {
             n = socket.read(&mut bytes), if !eof => {
@@ -168,21 +174,25 @@ async fn session(
                 if n == 0 { eof = true; }
                 else {
                     let received = Instant::now();
-                    last_data = received;
-                    decoder.feed(&bytes[..n], |frame| {
+                    let input = bytes.get(..n).ok_or(io::ErrorKind::InvalidData)?;
+                    decoder.feed(input, |frame| {
                         stats.packets.fetch_add(1, Ordering::Relaxed);
                         let mut block = [0; SAMPLES];
                         for (sample, pair) in block.iter_mut().zip(frame.pcm.as_chunks::<2>().0) {
                             *sample = i16::from_le_bytes(*pair);
                         }
-                        if jitter.insert(frame.seq, block, received) == Insert::Overrun {
-                            stats.overruns.fetch_add(1, Ordering::Relaxed);
+                        // Partial reads and replays must not keep the only session alive.
+                        match jitter.insert(frame.seq, block, received) {
+                            Insert::Ignored => return,
+                            Insert::Overrun => { stats.overruns.fetch_add(1, Ordering::Relaxed); }
+                            Insert::Accepted => {}
                         }
+                        last_frame = received;
                     })?;
                 }
             }
             _ = timer.tick() => {
-                if last_data.elapsed() >= time::Duration::from_secs(3) {
+                if last_frame.elapsed() >= time::Duration::from_secs(3) {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
                 started |= jitter.ready(Instant::now());
@@ -192,7 +202,7 @@ async fn session(
                         [0; SAMPLES]
                     });
                     if producer.vacant_len() >= SAMPLES {
-                        *written += producer.push_slice(&block) as u64;
+                        *written = written.saturating_add(producer.push_slice(&block) as u64);
                     } else {
                         stats.overruns.fetch_add(1, Ordering::Relaxed);
                     }
@@ -212,6 +222,35 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
+    async fn partial_bytes_do_not_extend_session_timeout() -> io::Result<()> {
+        let stats = audio::Shared::default();
+        let (mut producer, _consumer) = HeapRb::<i16>::new(8 * SAMPLES).split();
+        let (mut writer, socket) = tokio::io::duplex(32);
+        let mut written = 0;
+        let result = tokio::select! {
+            result = session(socket, &mut producer, &mut written, &stats) => result,
+            _ = async {
+                for byte in b"MLNK" {
+                    writer.write_all(&[*byte]).await?;
+                    time::sleep(time::Duration::from_secs(1)).await;
+                }
+                Ok::<_, io::Error>(())
+            } => return Err(io::Error::other("partial header kept session open")),
+        };
+        assert_eq!(
+            result.err().map(|e| e.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+        assert_eq!(written, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        clippy::indexing_slicing,
+        reason = "fixed test fixture"
+    )]
     async fn fragmented_reconnect_resets_decoder_and_sequence() {
         let stats = audio::Shared::default();
         let (producer, mut consumer) = HeapRb::<i16>::new(8 * SAMPLES).split();
@@ -230,6 +269,11 @@ mod tests {
         .encode(&mut frame)
         .unwrap();
 
+        let mut bad = frame.clone();
+        bad[23..27].fill(255);
+        bad.extend_from_slice(&frame);
+        input.receive(bad.as_slice()).await;
+        assert!(!stats.connected.load(Ordering::Relaxed));
         input.receive(&frame[..17]).await;
         assert_eq!(stats.packets.load(Ordering::Relaxed), 0);
         for count in 1..=2 {

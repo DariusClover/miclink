@@ -1,5 +1,5 @@
 //! MicLink v1 framing over an ordered byte stream.
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 
 pub mod jitter;
 
@@ -8,6 +8,7 @@ pub const MICLINK_UUID: &str = "e7c43a24-7678-4c1f-b1cc-7b0226502b57";
 
 const MAGIC: &[u8; 4] = b"MLNK";
 const HEADER: usize = 27;
+const MAX_PAYLOAD: usize = 1920;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
@@ -39,44 +40,77 @@ pub struct Frame<'a> {
 }
 
 impl Frame<'_> {
+    /// Writes one 10 ms PCM frame with a little-endian v1 header.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` for unsupported formats or lengths, or a writer error.
     pub fn encode(&self, mut out: impl Write) -> io::Result<()> {
         if self.format.payload_len() != Some(self.pcm.len()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid v1 PCM frame",
-            ));
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut h = [0; HEADER];
-        h[..4].copy_from_slice(MAGIC);
-        h[4] = 1;
-        h[5..9].copy_from_slice(&self.seq.to_le_bytes());
-        h[9..17].copy_from_slice(&self.timestamp_us.to_le_bytes());
-        h[17..21].copy_from_slice(&self.format.sample_rate.to_le_bytes());
-        h[21] = self.format.channels;
-        h[22] = 1;
-        h[23..].copy_from_slice(&(self.pcm.len() as u32).to_le_bytes());
-        out.write_all(&h)?;
+        let mut header = [0; HEADER];
+        let mut h = header.as_mut_slice();
+        h.write_all(MAGIC)?;
+        h.write_all(&[1])?;
+        h.write_all(&self.seq.to_le_bytes())?;
+        h.write_all(&self.timestamp_us.to_le_bytes())?;
+        h.write_all(&self.format.sample_rate.to_le_bytes())?;
+        h.write_all(&[self.format.channels, 1])?;
+        h.write_all(&(self.pcm.len() as u32).to_le_bytes())?;
+        out.write_all(&header)?;
         out.write_all(self.pcm)
     }
 }
 
-fn parse_header(h: &[u8; HEADER]) -> Option<(Format, usize)> {
-    let format = Format {
-        sample_rate: u32::from_le_bytes(h[17..21].try_into().unwrap()),
-        channels: h[21],
-    };
-    let len = u32::from_le_bytes(h[23..27].try_into().unwrap()) as usize;
-    (&h[..4] == MAGIC && h[4] == 1 && h[22] == 1 && format.payload_len() == Some(len))
-        .then_some((format, len))
+struct Header {
+    seq: u32,
+    timestamp_us: u64,
+    format: Format,
+    len: usize,
 }
 
-/// One decoder per connection. Fixed storage bounds memory even for hostile lengths.
+fn parse_header(mut bytes: &[u8], expected: Option<Format>) -> io::Result<Header> {
+    fn field<const N: usize>(bytes: &mut &[u8]) -> io::Result<[u8; N]> {
+        let mut buf = [0; N];
+        bytes.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    if field::<4>(&mut bytes)? != *MAGIC || field::<1>(&mut bytes)? != [1] {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let seq = u32::from_le_bytes(field(&mut bytes)?);
+    let timestamp_us = u64::from_le_bytes(field(&mut bytes)?);
+    let sample_rate = u32::from_le_bytes(field(&mut bytes)?);
+    let [channels, codec] = field(&mut bytes)?;
+    let format = Format {
+        sample_rate,
+        channels,
+    };
+    let len = usize::try_from(u32::from_le_bytes(field(&mut bytes)?))
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    if codec != 1
+        || len > MAX_PAYLOAD
+        || format.payload_len() != Some(len)
+        || expected.is_some_and(|old| old != format)
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Header {
+        seq,
+        timestamp_us,
+        format,
+        len,
+    })
+}
+
+/// One decoder per connection. Storage is independent of the advertised length.
 pub struct Decoder {
     header: [u8; HEADER],
-    header_used: usize,
-    pcm: [u8; 1920],
+    pending: Option<Header>,
+    pcm: [u8; MAX_PAYLOAD],
+    // Bytes accumulated in the current phase (header or PCM).
     used: usize,
-    wanted: usize,
     format: Option<Format>,
 }
 
@@ -84,66 +118,60 @@ impl Decoder {
     pub fn new(format: Option<Format>) -> Self {
         Self {
             header: [0; HEADER],
-            header_used: 0,
-            pcm: [0; 1920],
+            pending: None,
+            pcm: [0; MAX_PAYLOAD],
             used: 0,
-            wanted: 0,
             format,
         }
     }
 
+    /// Emits complete frames, preserving a partial header or payload across reads.
+    ///
+    /// # Errors
+    /// Invalid headers and format changes return `InvalidData`. Discard the
+    /// decoder and close the connection on error.
     pub fn feed(&mut self, mut input: &[u8], mut emit: impl FnMut(Frame<'_>)) -> io::Result<()> {
         while !input.is_empty() {
-            if self.wanted == 0 {
-                let n = input.len().min(HEADER - self.header_used);
-                self.header[self.header_used..self.header_used + n].copy_from_slice(&input[..n]);
-                self.header_used += n;
-                input = &input[n..];
-                if self.header_used < HEADER {
-                    continue;
+            if let Some(h) = &self.pending {
+                let pcm = self
+                    .pcm
+                    .get_mut(..h.len)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                let rest = pcm.get_mut(self.used..).ok_or(io::ErrorKind::InvalidData)?;
+                self.used += input.read(rest)?;
+                if self.used == pcm.len() {
+                    emit(Frame {
+                        seq: h.seq,
+                        timestamp_us: h.timestamp_us,
+                        format: h.format,
+                        pcm,
+                    });
+                    self.pending = None;
+                    self.used = 0;
                 }
-                let Some((format, len)) = parse_header(&self.header) else {
-                    // Preserve an overlapping magic, including a prefix split across reads.
-                    let start = (1..HEADER)
-                        .find(|&i| {
-                            let n = (HEADER - i).min(MAGIC.len());
-                            self.header[i..i + n] == MAGIC[..n]
-                        })
-                        .unwrap_or(HEADER);
-                    self.header.copy_within(start.., 0);
-                    self.header_used -= start;
-                    continue;
-                };
-                if self.format.is_some_and(|old| old != format) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "session PCM format changed",
-                    ));
+            } else {
+                let rest = self
+                    .header
+                    .get_mut(self.used..)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                self.used += input.read(rest)?;
+                if self.used == HEADER {
+                    let h = parse_header(&self.header, self.format)?;
+                    self.format = Some(h.format);
+                    self.pending = Some(h);
+                    self.used = 0;
                 }
-                self.format = Some(format);
-                self.wanted = len;
-            }
-            let n = input.len().min(self.wanted - self.used);
-            self.pcm[self.used..self.used + n].copy_from_slice(&input[..n]);
-            self.used += n;
-            input = &input[n..];
-            if self.used == self.wanted {
-                emit(Frame {
-                    seq: u32::from_le_bytes(self.header[5..9].try_into().unwrap()),
-                    timestamp_us: u64::from_le_bytes(self.header[9..17].try_into().unwrap()),
-                    format: self.format.unwrap(),
-                    pcm: &self.pcm[..self.used],
-                });
-                self.header_used = 0;
-                self.used = 0;
-                self.wanted = 0;
             }
         }
         Ok(())
     }
 
+    /// Checks that the stream ended between frames.
+    ///
+    /// # Errors
+    /// Returns `UnexpectedEof` if the last header or payload was truncated.
     pub fn finish(self) -> io::Result<()> {
-        if self.header_used == 0 {
+        if self.pending.is_none() && self.used == 0 {
             Ok(())
         } else {
             Err(io::ErrorKind::UnexpectedEof.into())

@@ -43,10 +43,15 @@ impl AudioInputCallback for Capture {
             return DataCallbackResult::Stop;
         }
         while !samples.is_empty() {
-            let take = samples.len().min(SAMPLES - self.used);
-            self.block.samples[self.used..self.used + take].copy_from_slice(&samples[..take]);
+            let Some(dst) = self.block.samples.get_mut(self.used..) else {
+                CAPTURE_FAILED.store(true, Ordering::Release);
+                return DataCallbackResult::Stop;
+            };
+            let take = samples.len().min(dst.len());
+            let (src, rest) = samples.split_at(take);
+            dst.split_at_mut(take).0.copy_from_slice(src);
             self.used += take;
-            samples = &samples[take..];
+            samples = rest;
             if self.used == SAMPLES {
                 if self.producer.try_push(self.block).is_err() {
                     OVERRUNS.fetch_add(1, Ordering::Relaxed);

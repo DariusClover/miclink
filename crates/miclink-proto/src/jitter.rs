@@ -29,6 +29,10 @@ impl<T> Default for Jitter<T> {
 }
 
 impl<T> Jitter<T> {
+    fn slot(&mut self, seq: u32) -> Option<&mut Option<T>> {
+        self.slots.get_mut(seq as usize % WINDOW)
+    }
+
     pub fn insert(&mut self, seq: u32, data: T, now: Instant) -> Insert {
         if self.first.is_none() {
             self.next = seq;
@@ -42,12 +46,16 @@ impl<T> Jitter<T> {
         if overrun {
             let advance = distance - WINDOW as u32 + 1;
             for i in 0..advance.min(WINDOW as u32) {
-                self.slots[self.next.wrapping_add(i) as usize % WINDOW] = None;
+                if let Some(slot) = self.slot(self.next.wrapping_add(i)) {
+                    *slot = None;
+                }
             }
             self.next = self.next.wrapping_add(advance);
         }
         self.span = self.span.max(seq.wrapping_sub(self.next) + 1);
-        let slot = &mut self.slots[seq as usize % WINDOW];
+        let Some(slot) = self.slot(seq) else {
+            return Insert::Ignored;
+        };
         if slot.is_some() {
             return Insert::Ignored;
         }
@@ -72,7 +80,7 @@ impl<T> Jitter<T> {
 
     /// Call only after prefill, once per local playout interval.
     pub fn tick(&mut self) -> Option<T> {
-        let data = self.slots[self.next as usize % WINDOW].take();
+        let data = self.slot(self.next).and_then(Option::take);
         self.next = self.next.wrapping_add(1);
         data
     }

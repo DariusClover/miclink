@@ -2,7 +2,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
     },
     thread,
     time::Duration,
@@ -42,6 +42,12 @@ pub(super) enum Transport {
     External(SyncSender<Vec<u8>>),
 }
 
+// These locks protect replaceable values, never raw resources. Keep shutdown
+// and cleanup available even if a previous control call unwound under the lock.
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 type Chunks = Arc<Mutex<Receiver<Vec<u8>>>>;
 static CHUNKS: Mutex<Option<Chunks>> = Mutex::new(None);
 
@@ -59,7 +65,7 @@ pub fn start_external_stream() -> Result<(), StartError> {
 #[uniffi::export]
 pub fn poll_encoded_chunk(timeout_ms: u32) -> Option<Vec<u8>> {
     // Never hold the lifecycle lock while waiting for the producer.
-    let chunks = CHUNKS.lock().unwrap().clone()?;
+    let chunks = lock(&CHUNKS).clone()?;
     let receiver = chunks.try_lock().ok()?;
     receiver
         .recv_timeout(Duration::from_millis(timeout_ms.into()))
@@ -83,7 +89,7 @@ pub fn start_stream(host: String, port: u16) -> Result<(), StartError> {
 }
 
 fn start(transport: Transport, chunks: Option<Chunks>) -> Result<(), StartError> {
-    let mut status = STATUS.lock().unwrap();
+    let mut status = lock(&STATUS);
     if !matches!(
         status.0,
         ConnectionState::Idle | ConnectionState::Disconnected
@@ -99,8 +105,8 @@ fn start(transport: Transport, chunks: Option<Chunks>) -> Result<(), StartError>
         .name("miclink-capture".into())
         .spawn(move || {
             let result = super::capture::run(transport);
-            let mut status = STATUS.lock().unwrap();
-            *CHUNKS.lock().unwrap() = None;
+            let mut status = lock(&STATUS);
+            *lock(&CHUNKS) = None;
             *status = if CANCEL.load(Ordering::Acquire) {
                 (ConnectionState::Idle, None)
             } else {
@@ -111,20 +117,20 @@ fn start(transport: Transport, chunks: Option<Chunks>) -> Result<(), StartError>
             };
         })
         .map_err(|_| StartError::WorkerUnavailable)?;
-    *CHUNKS.lock().unwrap() = chunks;
+    *lock(&CHUNKS) = chunks;
     *status = (ConnectionState::Connecting, None);
     Ok(())
 }
 
 pub(super) fn retrying(error: &std::io::Error) {
-    let mut status = STATUS.lock().unwrap();
+    let mut status = lock(&STATUS);
     if !CANCEL.load(Ordering::Acquire) {
         *status = (ConnectionState::Connecting, Some(error.to_string()));
     }
 }
 
 pub(super) fn mark_streaming() {
-    let mut status = STATUS.lock().unwrap();
+    let mut status = lock(&STATUS);
     if status.0 == ConnectionState::Connecting {
         *status = (ConnectionState::Streaming, None);
     }
@@ -132,20 +138,20 @@ pub(super) fn mark_streaming() {
 
 #[uniffi::export]
 pub fn stop_stream() {
-    let mut status = STATUS.lock().unwrap();
+    let mut status = lock(&STATUS);
     if matches!(
         status.0,
         ConnectionState::Connecting | ConnectionState::Streaming
     ) {
         status.0 = ConnectionState::Stopping;
-        *CHUNKS.lock().unwrap() = None;
+        *lock(&CHUNKS) = None;
         CANCEL.store(true, Ordering::Release);
     }
 }
 
 #[uniffi::export]
 pub fn get_stats() -> Stats {
-    let status = STATUS.lock().unwrap();
+    let status = lock(&STATUS);
     Stats {
         audio_restarts: AUDIO_RESTARTS.load(Ordering::Relaxed),
         tcp_reconnects: TCP_RECONNECTS.load(Ordering::Relaxed),

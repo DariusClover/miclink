@@ -8,15 +8,16 @@ use miclink_proto::MICLINK_UUID;
 use std::{io, time::Duration};
 use tokio::time;
 
-fn profile() -> Profile {
-    Profile {
-        uuid: Uuid::parse_str(MICLINK_UUID).expect("MicLink UUID"),
+fn profile() -> io::Result<Profile> {
+    Ok(Profile {
+        uuid: Uuid::parse_str(MICLINK_UUID)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
         name: Some("MicLink".into()),
         role: Some(Role::Server),
         channel: Some(0), // BlueZ chooses a free channel and publishes it via SDP.
         require_authentication: Some(true),
         ..Default::default()
-    }
+    })
 }
 
 pub async fn listen(input: &mut Input<'_>) -> io::Result<()> {
@@ -37,7 +38,7 @@ async fn serve(input: &mut Input<'_>) -> io::Result<()> {
     if !adapter.is_powered().await? {
         return Err(io::Error::other("Adaptador Bluetooth apagado"));
     }
-    let mut requests = session.register_profile(profile()).await?;
+    let mut requests = session.register_profile(profile()?).await?;
     let mut health = time::interval(Duration::from_secs(3));
     loop {
         eprintln!(
@@ -88,11 +89,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn authenticated_server() {
-        let profile = profile();
+    fn authenticated_server() -> io::Result<()> {
+        let profile = profile()?;
         assert_eq!(profile.uuid.get_version_num(), 4);
         assert_eq!(profile.uuid.to_string(), MICLINK_UUID);
         assert!(matches!(profile.role, Some(Role::Server)));
         assert_eq!(profile.require_authentication, Some(true));
+        Ok(())
     }
 }

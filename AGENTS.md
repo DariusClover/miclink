@@ -42,3 +42,10 @@ El servicio RFCOMM de MicLink usa el UUID v4 fijo
 `e7c43a24-7678-4c1f-b1cc-7b0226502b57` de `miclink_proto::MICLINK_UUID`.
 Linux anuncia el servicio y Android consulta el UUID mediante UniFFI.
 Ambos transportes usan PCM S16LE mono a 48 kHz, igual que PipeWire.
+
+## Reglas de seguridad y robustez en Rust
+
+- **Cero panics en tiempo de ejecución:** Está prohibido usar `.unwrap()`, `.expect()`, `panic!()` o indexación directa (`slice[i]`) fuera de tests en los tres crates. Usa propagación de errores con `?` o manejo explícito para que una desconexión USB/Bluetooth nunca cierre la aplicación.
+- **Validación de entrada en transportes:** Todo paquete recibido por ADB/TCP o RFCOMM/SPP debe validar su cabecera y longitud máxima permitida antes de reservar memoria para el payload. En v1 el máximo es de 1920 bytes y el perfil mono de 48 kHz exige exactamente 960 bytes. Una cabecera inválida termina la sesión. Al reconectar, reinicia el decodificador y el jitter buffer.
+- **Auditoría de código `unsafe`:** Minimiza el uso de `unsafe` (solo permitido en bindings estrictos de PipeWire/FFI). Todo bloque `unsafe` requiere un comentario `// SAFETY:` explicando sus invariantes.
+- **Auditoría de dependencias:** Antes de añadir un nuevo crate a `Cargo.toml`, verifica que sea mantenido activamente y ejecuta `cargo audit` si está disponible en el sistema.

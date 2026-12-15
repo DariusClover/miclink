@@ -50,19 +50,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bluetooth_options() {
-        let cli = Cli::try_parse_from(["miclink", "bt", "--set-default"]).unwrap();
+    fn bluetooth_options() -> clap::error::Result<()> {
+        let cli = Cli::try_parse_from(["miclink", "bt", "--set-default"])?;
         assert!(matches!(cli.command, Some(Mode::Bt)) && cli.set_default);
+        Ok(())
     }
 
     #[test]
-    fn usb_options() {
-        assert_eq!(Cli::try_parse_from(["miclink", "usb"]).unwrap().port, 5550);
-        let cli =
-            Cli::try_parse_from(["miclink", "usb", "--port", "6000", "--set-default"]).unwrap();
+    fn usb_options() -> clap::error::Result<()> {
+        assert_eq!(Cli::try_parse_from(["miclink", "usb"])?.port, 5550);
+        let cli = Cli::try_parse_from(["miclink", "usb", "--port", "6000", "--set-default"])?;
         assert!(cli.set_default && cli.port == 6000);
         for port in ["0", "65536", "abc"] {
             assert!(Cli::try_parse_from(["miclink", "usb", "--port", port]).is_err());
         }
+        Ok(())
     }
 }

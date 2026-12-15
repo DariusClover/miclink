@@ -307,7 +307,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "miclink-android-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "miclink-proto",
  "oboe",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "miclink-proto"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "minimal-lexical"
@@ -435,9 +435,9 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "ringbuf"
-version = "0.4.8"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe47b720588c8702e34b5979cb3271a8b1842c7cb6f57408efa70c779363488c"
+checksum = "0b123165531e325df9079f56c036f2da4103a5d5abfef9e2fda4b9c34d1ef7aa"
 dependencies = [
  "crossbeam-utils",
  "portable-atomic",
