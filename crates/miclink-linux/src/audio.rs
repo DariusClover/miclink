@@ -28,16 +28,22 @@ pub struct Shared {
 }
 
 pub struct Output {
+    published: Option<tokio::sync::oneshot::Sender<u32>>,
     pcm: HeapCons<i16>,
     consumed: u64,
     stats: Arc<Shared>,
 }
 
 impl Output {
-    pub fn new(pcm: HeapCons<i16>, stats: Arc<Shared>) -> Self {
+    pub fn new(
+        pcm: HeapCons<i16>,
+        stats: Arc<Shared>,
+        published: Option<tokio::sync::oneshot::Sender<u32>>,
+    ) -> Self {
         Self {
             pcm,
             consumed: 0,
+            published,
             stats,
         }
     }
@@ -104,7 +110,7 @@ fn process(stream: &Stream, output: &mut Output) {
     *chunk.size_mut() = size as u32;
 }
 
-pub fn run(output: Output, commands: pw::channel::Receiver<()>) -> Result<(), Box<dyn Error>> {
+pub fn run(mut output: Output, commands: pw::channel::Receiver<()>) -> Result<(), Box<dyn Error>> {
     pw::init();
     let mainloop = Rc::new(pw::main_loop::MainLoopBox::new(None)?);
     let context = pw::context::ContextBox::new(mainloop.loop_(), None)?;
@@ -122,14 +128,35 @@ pub fn run(output: Output, commands: pw::channel::Receiver<()>) -> Result<(), Bo
     )?;
     let quit = mainloop.clone();
     let failure = Rc::new(RefCell::new(None));
+    let core_error = failure.clone();
+    let core_loop = mainloop.clone();
+    let _core_listener = core
+        .add_listener_local()
+        .error(move |id, _, code, message| {
+            if id == pw::core::PW_ID_CORE {
+                *core_error.borrow_mut() = Some(format!("PipeWire core ({code}): {message}"));
+                core_loop.quit();
+            }
+        })
+        .register();
     let stream_error = failure.clone();
+    let mut published = output.published.take();
     // Register control and RT independently so they never share mutable listener data.
     let _control = stream
         .add_local_listener::<()>()
-        .state_changed(move |_, _, _, state| {
+        .state_changed(move |stream, _, _, state| {
             let msg = match state {
                 StreamState::Error(msg) => msg,
                 StreamState::Unconnected => "PipeWire disconnected".into(),
+                StreamState::Paused | StreamState::Streaming => {
+                    let id = stream.node_id();
+                    if id != spa::constants::ID_INVALID {
+                        if let Some(sender) = published.take() {
+                            let _ = sender.send(id);
+                        }
+                    }
+                    return;
+                }
                 _ => return,
             };
             *stream_error.borrow_mut() = Some(msg);
@@ -189,7 +216,7 @@ mod tests {
     fn same_output_resumes_after_silence() {
         let (mut tx, rx) = HeapRb::new(8).split();
         let stats = Arc::new(Shared::default());
-        let mut output = Output::new(rx, stats.clone());
+        let mut output = Output::new(rx, stats.clone(), None);
         let mut out = [0; 4];
         tx.push_slice(&[12, 34, 56]);
         output.fill(&mut out);
@@ -209,7 +236,7 @@ mod tests {
     fn reset_and_zero_fill_across_partial_quantum() {
         let (mut tx, rx) = HeapRb::new(8).split();
         let stats = Arc::new(Shared::default());
-        let mut output = Output::new(rx, stats.clone());
+        let mut output = Output::new(rx, stats.clone(), None);
         tx.push_slice(&[1, 2, 3]);
         stats.session_start.store(3, Ordering::Release);
         tx.push_slice(&[-2, 513]);

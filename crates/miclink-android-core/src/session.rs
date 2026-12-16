@@ -57,6 +57,11 @@ pub fn miclink_uuid() -> String {
 }
 
 #[uniffi::export]
+pub fn protocol_version() -> u8 {
+    miclink_proto::PROTOCOL_VERSION
+}
+
+#[uniffi::export]
 pub fn start_external_stream() -> Result<(), StartError> {
     let (tx, rx) = mpsc::sync_channel(8);
     start(Transport::External(tx), Some(Arc::new(Mutex::new(rx))))

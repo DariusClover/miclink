@@ -1,0 +1,23 @@
+pkgname=miclink-linux
+pkgver=0.1.1
+pkgrel=1
+pkgdesc='Micrófono virtual PipeWire para recibir audio de Android'
+arch=('x86_64')
+depends=('pipewire' 'dbus' 'libpulse')
+makedepends=('cargo' 'clang' 'pkgconf')
+optdepends=('android-tools: modo USB via adb' 'bluez-utils: modo Bluetooth')
+source=()
+sha256sums=()
+
+build() {
+    cd "$startdir/../.."
+    CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked -p miclink-linux
+}
+
+package() {
+    local unit="$pkgdir/usr/lib/systemd/user/miclink-linux.service"
+    install -Dm755 "$srcdir/target/release/miclink-linux" "$pkgdir/usr/bin/miclink-linux"
+    install -Dm644 "$startdir/../../systemd/miclink-linux.service" "$unit"
+    sed -i 's|^ExecStart=%h/\.local/bin/miclink-linux usb$|ExecStart=/usr/bin/miclink-linux usb|' "$unit"
+    grep -Fxq 'ExecStart=/usr/bin/miclink-linux usb' "$unit"
+}

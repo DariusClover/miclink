@@ -7,6 +7,7 @@ on:
       - 'crates/miclink-android-core/**'
       - 'android-app/**'
       - '.github/workflows/android-apk.yml'
+      - 'rust-toolchain.toml'
       - '.cargo/config.toml'
       - '.agents/skills/android-rust-uniffi/scripts/gen-uniffi-kotlin.sh'
   workflow_dispatch:
@@ -16,12 +17,19 @@ permissions:
 
 jobs:
   apk:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       JNI: android-app/app/src/main/jniLibs
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
+      - name: Instalar toolchain Rust y target Android
+        run: |
+          toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt
+          rustup target add --toolchain "$toolchain" aarch64-linux-android
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
+          rustc +"$toolchain" --version
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -53,9 +61,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Install Rust toolchain for Android
+      - name: Instalar cargo-ndk
         run: |
-          rustup target add aarch64-linux-android
           sudo apt-get update
           sudo apt-get install -y clang mold gawk
           cargo install cargo-ndk --version 4.1.2 --locked
@@ -64,7 +71,7 @@ jobs:
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
-          cargo ndk -t arm64-v8a --platform 27 -o "$GITHUB_WORKSPACE/$JNI" build --release --lib
+          cargo ndk -t arm64-v8a --platform 27 -o "$GITHUB_WORKSPACE/$JNI" build --locked --release --lib
       - name: Generate Kotlin from the packaged library
         working-directory: crates/miclink-android-core
         run: |

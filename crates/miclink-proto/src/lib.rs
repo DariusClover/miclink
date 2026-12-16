@@ -6,6 +6,26 @@ pub mod jitter;
 /// MicLink Classic Bluetooth service advertised by Linux via SDP.
 pub const MICLINK_UUID: &str = "e7c43a24-7678-4c1f-b1cc-7b0226502b57";
 
+pub const PROTOCOL_VERSION: u8 = 1;
+
+#[derive(Debug)]
+pub struct UnsupportedVersion {
+    pub expected: u8,
+    pub received: u8,
+}
+
+impl std::fmt::Display for UnsupportedVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Versión de protocolo incompatible (esperada {}, recibida {})",
+            self.expected, self.received
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedVersion {}
+
 const MAGIC: &[u8; 4] = b"MLNK";
 const HEADER: usize = 27;
 const MAX_PAYLOAD: usize = 1920;
@@ -51,7 +71,7 @@ impl Frame<'_> {
         let mut header = [0; HEADER];
         let mut h = header.as_mut_slice();
         h.write_all(MAGIC)?;
-        h.write_all(&[1])?;
+        h.write_all(&[PROTOCOL_VERSION])?;
         h.write_all(&self.seq.to_le_bytes())?;
         h.write_all(&self.timestamp_us.to_le_bytes())?;
         h.write_all(&self.format.sample_rate.to_le_bytes())?;
@@ -76,8 +96,18 @@ fn parse_header(mut bytes: &[u8], expected: Option<Format>) -> io::Result<Header
         Ok(buf)
     }
 
-    if field::<4>(&mut bytes)? != *MAGIC || field::<1>(&mut bytes)? != [1] {
+    if field::<4>(&mut bytes)? != *MAGIC {
         return Err(io::ErrorKind::InvalidData.into());
+    }
+    let [received] = field(&mut bytes)?;
+    if received != PROTOCOL_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            UnsupportedVersion {
+                expected: PROTOCOL_VERSION,
+                received,
+            },
+        ));
     }
     let seq = u32::from_le_bytes(field(&mut bytes)?);
     let timestamp_us = u64::from_le_bytes(field(&mut bytes)?);

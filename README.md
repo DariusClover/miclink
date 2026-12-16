@@ -27,6 +27,25 @@ cd miclink-linux-v0.1.0-x86_64-linux-gnu
 
 El instalador copia el binario a `~/.local/bin/miclink-linux`.
 
+En Arch o CachyOS también puedes construir el paquete desde un checkout
+completo del repositorio. Instala las dependencias de compilación, incluido
+`mold`, que usa el enlazador del proyecto. Desde la raíz ejecuta:
+
+```sh
+cd packaging/arch
+CARGO_BUILD_JOBS=2 makepkg --cleanbuild --force
+pacman -U ./miclink-linux-*.pkg.tar.zst
+```
+
+El paquete instala `/usr/bin/miclink-linux` y la unidad de usuario de systemd.
+Usa esa ruta en los ejemplos si elegiste el paquete de Arch.
+
+Ejecuta `miclink-linux doctor` para comprobar PipeWire, las bibliotecas,
+los controles de audio, ADB y BlueZ. Puedes hacerlo antes de conectar el
+teléfono. Si solo está disponible un transporte, verás una advertencia y
+podrás usar el otro. Usa `~/.local/bin/miclink-linux doctor` si instalaste
+el binario en tu cuenta y ese directorio queda fuera de tu `PATH`.
+
 ### Android
 
 1. Abre `miclink-android-<tag>-arm64-v8a.apk` en un teléfono **ARM64 con Android 8.1 o posterior**. Si el sistema lo pide, permite al navegador o gestor de archivos instalar este APK.
@@ -62,8 +81,8 @@ el APK de la Release.
 3. En MicLink selecciona **Bluetooth**, concede acceso a dispositivos cercanos si se solicita, elige el equipo emparejado y pulsa **Iniciar**.
 
 En ambos modos, selecciona **MicLink Virtual Mic** como entrada de audio.
-Con PipeWire Pulse y `pactl` puedes añadir `--set-default` al comando para
-convertirla en la entrada predeterminada. La fuente entrega silencio mientras
+Añade `--set-default` para convertirla en la entrada predeterminada. MicLink
+usa `pactl` y recurre a `wpctl` si falta el ejecutable de `pactl`. La fuente entrega silencio mientras
 espera una conexión y permanece disponible si el teléfono se desconecta.
 Pulsa **Detener** en Android o **Ctrl+C** en Linux para cerrar la sesión.
 
@@ -76,6 +95,9 @@ install -Dm644 systemd/miclink-linux.service ~/.config/systemd/user/miclink-linu
 systemctl --user daemon-reload
 systemctl --user enable --now miclink-linux.service
 ```
+
+Con el paquete de Arch, habilita directamente la unidad instalada con
+`systemctl --user enable --now miclink-linux.service`.
 
 Consulta los registros con `journalctl --user -fu miclink-linux.service`.
 Para detener y desactivar el servicio ejecuta
