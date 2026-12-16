@@ -43,9 +43,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev mold pkg-config libpipewire-0.3-dev libdbus-1-dev
-          rustup update stable
-          rustup default stable
-          rustup component add clippy
       - run: cargo check --locked
       - run: cargo clippy --locked --workspace -- -D warnings
       - run: cargo test --locked --workspace
@@ -73,6 +70,13 @@ jobs:
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           persist-credentials: false
+      - name: Instalar toolchain Rust y target Android
+        run: |
+          toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt
+          rustup target add --toolchain "$toolchain" aarch64-linux-android
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
+          rustc +"$toolchain" --version
       - name: Preparar versión Android
         run: |
           if [[ ! "$RELEASE_TAG" =~ $VERSION_PATTERN ]]; then
@@ -130,9 +134,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Install Rust toolchain for Android
+      - name: Instalar cargo-ndk
         run: |
-          rustup target add aarch64-linux-android
           sudo apt-get update
           sudo apt-get install -y clang mold gawk
           cargo install cargo-ndk --version 4.1.2 --locked

@@ -1,4 +1,7 @@
-use super::{audio, bluetooth, usb, Block, Mode, INTERVAL, SAMPLES};
+use super::{
+    audio, bluetooth, command_error, command_output, usb, Block, Mode, INTERVAL, PROBE_TIMEOUT,
+    SAMPLES,
+};
 use miclink_proto::{
     jitter::{Insert, Jitter},
     Decoder, Format,
@@ -6,6 +9,7 @@ use miclink_proto::{
 use ringbuf::{traits::*, HeapProd, HeapRb};
 use std::{
     io,
+    path::Path,
     sync::{atomic::Ordering, Arc},
     thread,
     time::Instant,
@@ -13,6 +17,7 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     net::TcpListener,
+    process::Command,
     signal::unix::{signal, SignalKind},
     sync::oneshot,
     time,
@@ -32,7 +37,8 @@ pub async fn run(port: u16, mode: Mode, set_default: bool) -> io::Result<()> {
     };
     let (producer, consumer) = HeapRb::<i16>::new(8 * SAMPLES).split();
     let stats = Arc::new(audio::Shared::default());
-    let output = audio::Output::new(consumer, stats.clone());
+    let (published, node) = oneshot::channel();
+    let output = audio::Output::new(consumer, stats.clone(), set_default.then_some(published));
     let (quit, commands) = pipewire::channel::channel();
     let (done, stopped) = oneshot::channel();
     let worker = thread::Builder::new()
@@ -67,7 +73,12 @@ pub async fn run(port: u16, mode: Mode, set_default: bool) -> io::Result<()> {
         _ = interrupt.recv() => Ok(()),
         _ = terminate.recv() => Ok(()),
         _ = report(&stats, transport) => Ok(()),
-        _ = select_default(), if set_default => Ok(()),
+        r = async {
+            let id = node.await.map_err(|_| io::Error::other("PipeWire cerró antes de publicar miclink.source"))?;
+            select_default(id).await?;
+            eprintln!("Entrada predeterminada: MicLink Virtual Mic");
+            std::future::pending().await
+        }, if set_default => r,
         _ = stopped => Ok(()),
     };
     let _ = quit.send(());
@@ -92,21 +103,40 @@ pub async fn run(port: u16, mode: Mode, set_default: bool) -> io::Result<()> {
     result
 }
 
-async fn select_default() {
-    for retry in 0..20 {
-        match usb::command("pactl", &["set-default-source", "miclink.source"]).await {
-            Ok(_) => {
-                eprintln!("Entrada predeterminada: MicLink Virtual Mic");
-                break;
+async fn select_default(node_id: u32) -> io::Result<()> {
+    select_with(node_id, Path::new("pactl"), Path::new("wpctl")).await
+}
+
+async fn select_with(node_id: u32, pactl: &Path, wpctl: &Path) -> io::Result<()> {
+    let deadline = time::Instant::now() + PROBE_TIMEOUT;
+    let mut last_error = None;
+    loop {
+        let mut cmd = Command::new(pactl);
+        cmd.args(["set-default-source", "miclink.source"]);
+        match command_output(cmd, deadline).await {
+            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) => last_error = Some(command_error(&output)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut cmd = Command::new(wpctl);
+                cmd.arg("set-default").arg(node_id.to_string());
+                let output = command_output(cmd, deadline)
+                    .await
+                    .map_err(|e| io::Error::new(e.kind(), format!("wpctl: {e}")))?;
+                return if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(command_error(&output))
+                };
             }
-            Err(error) if retry == 19 || error.kind() == io::ErrorKind::NotFound => {
-                eprintln!("No se pudo seleccionar miclink.source con pactl: {error}");
-                break;
-            }
-            Err(_) => time::sleep(time::Duration::from_millis(250)).await,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Err(last_error.unwrap_or(e)),
+            Err(e) => return Err(e),
+        }
+        time::sleep_until(deadline.min(time::Instant::now() + time::Duration::from_millis(150)))
+            .await;
+        if time::Instant::now() >= deadline {
+            return Err(last_error.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
         }
     }
-    std::future::pending::<()>().await;
 }
 
 async fn report(stats: &audio::Shared, transport: &str) {
@@ -222,6 +252,66 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
+    async fn default_source_retries_and_falls_back_only_for_missing_pactl() -> io::Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt, time::SystemTime};
+
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("miclink-default-{}-{stamp}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let pactl = dir.join("pactl");
+        let wpctl = dir.join("wpctl");
+        let write_script = |path: &Path, body: &str| -> io::Result<()> {
+            fs::write(
+                path,
+                format!("#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\n{body}\n"),
+            )?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        };
+        write_script(&wpctl, r#"echo "$*" >> fallback"#)?;
+        let check_pactl_args = r#"[ "$*" = "set-default-source miclink.source" ] || exit 1"#;
+        write_script(&pactl, check_pactl_args)?;
+        select_with(42, &pactl, &wpctl).await?;
+
+        write_script(
+            &pactl,
+            r#"if [ -f attempted ]; then exit 0; fi
+touch attempted
+exit 1"#,
+        )?;
+        select_with(42, &pactl, &wpctl).await?;
+        assert!(dir.join("attempted").exists());
+
+        write_script(&pactl, "echo 'source pending' >&2; exit 1")?;
+        let error = select_with(42, &pactl, &wpctl).await.unwrap_err();
+        assert!(error.to_string().contains("source pending"));
+
+        write_script(&pactl, "echo $$ > pid; exec sleep 30")?;
+        let error = time::timeout(
+            time::Duration::from_secs(4),
+            select_with(42, &pactl, &wpctl),
+        )
+        .await
+        .map_err(io::Error::other)?
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let pid = fs::read_to_string(dir.join("pid"))?;
+        assert!(!Path::new("/proc").join(pid.trim()).exists());
+        assert!(!dir.join("fallback").exists());
+
+        fs::remove_file(&pactl)?;
+        select_with(42, &pactl, &wpctl).await?;
+        assert_eq!(
+            fs::read_to_string(dir.join("fallback"))?,
+            "set-default 42\n"
+        );
+        fs::remove_dir_all(dir)
+    }
+
+    #[tokio::test]
     async fn partial_bytes_do_not_extend_session_timeout() -> io::Result<()> {
         let stats = audio::Shared::default();
         let (mut producer, _consumer) = HeapRb::<i16>::new(8 * SAMPLES).split();
@@ -274,6 +364,9 @@ mod tests {
         bad.extend_from_slice(&frame);
         input.receive(bad.as_slice()).await;
         assert!(!stats.connected.load(Ordering::Relaxed));
+        let mut incompatible = frame.clone();
+        incompatible[4] = 2;
+        input.receive(incompatible.as_slice()).await;
         input.receive(&frame[..17]).await;
         assert_eq!(stats.packets.load(Ordering::Relaxed), 0);
         for count in 1..=2 {

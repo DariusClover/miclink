@@ -22,6 +22,7 @@ import android.widget.TextView
 import android.widget.Toast
 import org.miclink.core.ConnectionState
 import org.miclink.core.getStats
+import org.miclink.core.protocolVersion
 
 class MainActivity : Activity() {
     private lateinit var mode: RadioGroup
@@ -65,6 +66,8 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        val versionName = packageManager.getPackageInfo(packageName, 0).versionName
+        findViewById<TextView>(R.id.version).text = "MicLink ${versionName} · Protocolo ${protocolVersion().toInt()}"
         devices = findViewById(R.id.devices)
         mode = findViewById(R.id.mode)
         mode.setOnCheckedChangeListener { _, _ ->

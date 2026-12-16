@@ -66,6 +66,39 @@ fn golden_header_and_truncation() {
 }
 
 #[test]
+fn version_diagnostic_requires_valid_magic() {
+    let mut bytes = wire(Format::MONO_48K);
+    let mut frames = 0;
+    Decoder::new(Some(Format::MONO_48K))
+        .feed(&bytes, |frame| {
+            assert_eq!(frame.pcm.len(), 960);
+            frames += 1;
+        })
+        .unwrap();
+    assert_eq!(frames, 1);
+    bytes[4] = 2;
+    for valid_magic in [true, false] {
+        if !valid_magic {
+            bytes[0] = b'?';
+        }
+        let error = Decoder::new(Some(Format::MONO_48K))
+            .feed(&bytes[..HEADER], |_| panic!())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error
+                .get_ref()
+                .is_some_and(|e| e.is::<UnsupportedVersion>()),
+            valid_magic
+        );
+        assert_eq!(
+            error.to_string().contains("esperada 1, recibida 2"),
+            valid_magic
+        );
+    }
+}
+
+#[test]
 fn corrupt_header_ends_session_before_payload_or_resync() {
     let good = wire(Format::MONO_48K);
     let mut cases = Vec::new();

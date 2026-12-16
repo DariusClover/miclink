@@ -1,12 +1,13 @@
 [Unit]
 Description=MicLink Virtual Mic (USB)
-After=pipewire.service
+After=pipewire.service wireplumber.service bluetooth.target
+PartOf=pipewire.service
 Wants=pipewire.service
 
 [Service]
 ExecStart=%h/.local/bin/miclink-linux usb
-Restart=on-failure
-RestartSec=3
+Restart=always
+RestartSec=2
 
 [Install]
 WantedBy=default.target
