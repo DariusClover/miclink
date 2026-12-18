@@ -22,7 +22,7 @@ concurrency:
 
 env:
   CARGO_BUILD_JOBS: "2"
-  RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || 'v0.1.0' }}
+  RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || 'v0.2.0' }}
   VERSION_PATTERN: '^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$'
 
 jobs:
@@ -43,9 +43,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev mold pkg-config libpipewire-0.3-dev libdbus-1-dev
+      - run: cargo metadata --locked --manifest-path crates/miclink-android-core/Cargo.toml --format-version 1 > /dev/null
       - run: cargo check --locked
       - run: cargo clippy --locked --workspace -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Test Android core on Linux host
+        run: cargo test --locked --manifest-path crates/miclink-android-core/Cargo.toml --lib
       - run: cargo build --locked --release -p miclink-linux
       - name: Empaquetar cliente Linux
         run: |

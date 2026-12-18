@@ -1,6 +1,7 @@
 mod audio;
 mod bluetooth;
 mod doctor;
+mod dsp;
 mod server;
 mod tone;
 mod usb;
@@ -9,7 +10,7 @@ use clap::{Parser, Subcommand};
 use std::{
     io,
     process::{ExitCode, Output, Stdio},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 use tokio::{
@@ -29,7 +30,7 @@ static VERSION: LazyLock<String> = LazyLock::new(|| {
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 const INTERVAL: Duration = Duration::from_millis(10);
-const SAMPLES: usize = 480;
+const SAMPLES: usize = miclink_proto::FRAME_SAMPLES;
 type Block = [i16; SAMPLES];
 
 #[derive(Parser)]
@@ -43,6 +44,25 @@ struct Cli {
     /// Seleccionar MicLink Virtual Mic como entrada predeterminada
     #[arg(long, global = true)]
     set_default: bool,
+    /// Activar supresión de ruido RNNoise
+    #[arg(long, global = true)]
+    rnnoise: bool,
+    /// Ganancia en dB (−24 a +18)
+    #[arg(long, global = true, allow_hyphen_values = true, default_value = "0.0", value_parser = parse_gain_db)]
+    gain_db: i32,
+    /// Silenciar localmente
+    #[arg(long, global = true)]
+    muted: bool,
+}
+
+fn parse_gain_db(value: &str) -> Result<i32, String> {
+    let db = value
+        .parse::<f64>()
+        .map_err(|_| "Ganancia no numérica".to_owned())?;
+    if !db.is_finite() || !(-24.0..=18.0).contains(&db) {
+        return Err("Ganancia fuera de −24 a +18 dB".into());
+    }
+    Ok((db * 1000.0).round() as i32)
 }
 
 #[derive(Subcommand)]
@@ -65,7 +85,15 @@ async fn main() -> io::Result<ExitCode> {
     match cli.command.unwrap_or(Mode::Serve) {
         Mode::Doctor => return Ok(doctor::run().await),
         Mode::TestTone => tone::run(cli.port).await?,
-        mode => server::run(cli.port, mode, cli.set_default).await?,
+        mode => {
+            server::run(
+                cli.port,
+                mode,
+                cli.set_default,
+                Arc::new(dsp::AudioControl::new(cli.muted, cli.rnnoise, cli.gain_db)),
+            )
+            .await?
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -125,6 +153,26 @@ fn command_error(output: &Output) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn l10_dsp_flags() -> clap::error::Result<()> {
+        let cli = Cli::try_parse_from(["miclink"])?;
+        assert!(!cli.muted && !cli.rnnoise && cli.gain_db == 0);
+        for (mode, gain, expected) in [
+            ("bt", "-3.5", -3500),
+            ("usb", "-24", -24000),
+            ("serve", "18", 18000),
+        ] {
+            let cli =
+                Cli::try_parse_from(["miclink", mode, "--gain-db", gain, "--rnnoise", "--muted"])?;
+            assert_eq!(cli.gain_db, expected);
+            assert!(cli.rnnoise && cli.muted);
+            for invalid in ["-24.001", "18.001", "NaN", "-inf", "texto", "--muted"] {
+                assert!(Cli::try_parse_from(["miclink", mode, "--gain-db", invalid]).is_err());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn bluetooth_options() -> clap::error::Result<()> {

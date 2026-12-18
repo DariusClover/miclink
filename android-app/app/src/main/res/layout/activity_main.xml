@@ -25,6 +25,8 @@
         </LinearLayout>
         <Button android:id="@+id/toggle" android:text="Iniciar"
             android:layout_width="match_parent" android:layout_height="wrap_content" />
+        <Button android:id="@+id/mute" android:text="Silenciar" android:enabled="false"
+            android:layout_width="match_parent" android:layout_height="wrap_content" />
         <TextView android:id="@+id/stats" android:layout_marginTop="16dp"
             android:layout_width="match_parent" android:layout_height="wrap_content" />
         <TextView android:id="@+id/version" android:layout_marginTop="8dp"
