@@ -4,8 +4,8 @@ MicLink convierte el micrófono de tu teléfono Android en una entrada de
 audio para Linux. Conecta el teléfono por USB o Bluetooth Classic y
 selecciona **MicLink Virtual Mic** en Discord, OBS o tu aplicación de audio.
 
-**MicLink 0.2.0 usa el protocolo v2**, incompatible con v1. Actualiza Android
-y Linux juntos. Ambos transportes conservan PCM S16LE mono a 48 kHz.
+**MicLink Linux 0.3.0 y Android 0.2.0 usan el protocolo v2**, incompatible con v1.
+Actualiza ambos clientes si todavía usas v1. Ambos transportes conservan PCM S16LE mono a 48 kHz.
 
 ## Descarga e instalación
 
@@ -15,20 +15,24 @@ La publicación incluye `SHA256SUMS.txt` para comprobar las descargas con
 
 ### Linux
 
-El paquete precompilado es para **Linux x86_64** y se genera en Ubuntu 24.04.
-Necesitas PipeWire y un gestor de sesión como WirePlumber. Instala `adb` para
-usar USB o activa BlueZ y un adaptador Bluetooth Classic para usar Bluetooth.
+El paquete precompilado es para **Linux x86_64 GNU** y se genera en Ubuntu 24.04.
+Necesitas una distribución compatible con sus bibliotecas de sistema, PipeWire,
+D-Bus y un gestor de sesión como WirePlumber. Instala `pactl` (herramientas
+de PulseAudio) o `wpctl` para seleccionar el micrófono predeterminado.
+Instala `adb` para usar USB o activa BlueZ y un adaptador Bluetooth Classic
+para usar Bluetooth. `notify-send` (libnotify) permite mostrar avisos de escritorio.
 
 Extrae el archivo y ejecuta el instalador dentro del directorio extraído.
-Sustituye `v0.2.0` por la versión que descargaste.
+Sustituye `v0.3.0` por la versión que descargaste.
 
 ```sh
-tar -xzf miclink-linux-v0.2.0-x86_64-linux-gnu.tar.gz
-cd miclink-linux-v0.2.0-x86_64-linux-gnu
+tar -xzf miclink-linux-v0.3.0-x86_64-linux-gnu.tar.gz
+cd miclink-linux-v0.3.0-x86_64-linux-gnu
 ./install.sh
 ```
 
-El instalador copia el binario a `~/.local/bin/miclink-linux`.
+El instalador copia el binario a `~/.local/bin/miclink-linux`, el lanzador a
+`~/.local/share/applications` y el icono al tema `hicolor` de tu cuenta.
 
 En Arch o CachyOS también puedes construir el paquete desde un checkout
 completo del repositorio. Instala las dependencias de compilación, incluido
@@ -36,11 +40,11 @@ completo del repositorio. Instala las dependencias de compilación, incluido
 
 ```sh
 cd packaging/arch
-CARGO_BUILD_JOBS=2 makepkg --cleanbuild --force
-pacman -U ./miclink-linux-*.pkg.tar.zst
+CARGO_BUILD_JOBS=2 makepkg -si
 ```
 
-El paquete instala `/usr/bin/miclink-linux` y la unidad de usuario de systemd.
+El paquete instala `/usr/bin/miclink-linux`, el lanzador, el icono y la unidad
+opcional de usuario de systemd, deshabilitada por defecto.
 Usa esa ruta en los ejemplos si elegiste el paquete de Arch.
 
 Ejecuta `miclink-linux doctor` para comprobar PipeWire, las bibliotecas,
@@ -60,6 +64,40 @@ depuración con otra firma, Android pedirá desinstalarlo antes de instalar
 el APK de la Release.
 
 ## Usar MicLink
+
+Abre **MicLink** desde el lanzador de aplicaciones. La fuente
+`miclink.source` aparece como **MicLink Virtual Mic** y entrega silencio
+mientras espera al teléfono. Desde la bandeja selecciona USB o Bluetooth,
+silencia localmente, activa RNNoise, cambia la ganancia o fija la fuente como
+micrófono predeterminado. La misma fuente se conserva al cambiar de transporte.
+Selecciona **Salir** para cerrar la bandeja y liberar la fuente y el transporte.
+
+En Plasma, el icono utiliza StatusNotifierItem. En Hyprland con Waybar,
+incluye el módulo `tray` en la lista de módulos de tu configuración. Si no
+aparece el icono, comprueba que la bandeja esté activa, el bus de sesión D-Bus
+y los avisos con `notify-send`. Puedes ejecutar `miclink-linux tray` desde
+una terminal para consultar errores. Si antes habilitaste el servicio USB,
+desactívalo con `systemctl --user disable --now miclink-linux.service` antes
+de abrir MicLink desde el lanzador.
+
+Las preferencias de la bandeja se guardan en
+`$XDG_CONFIG_HOME/miclink/config.toml` o `~/.config/miclink/config.toml`.
+Este ejemplo contiene los valores iniciales.
+
+```toml
+mode = "usb"
+port = 5550
+set_default = false
+rnnoise_enabled = false
+gain_db = 0.0
+```
+
+El modo admite `usb` y `bt`, el puerto de USB admite valores de 1 a 65535 y
+la ganancia de −24 a +18 dB. El silencio local dura la sesión actual. El
+silencio remoto se recibe desde Android. Desactivar `set_default` guarda la
+preferencia y conserva la entrada predeterminada actual del sistema.
+
+Las opciones siguientes permiten ejecutar MicLink desde la terminal.
 
 ### USB
 
@@ -119,7 +157,7 @@ Mide al menos 60 segundos por escenario y transporte. El presupuesto de
 procesamiento es 10 ms por bloque; verifica p99, uso de CPU, saturaciones,
 underruns, latencia y continuidad al silenciar y reactivar.
 
-### Inicio automático por USB
+### Servicio opcional sin bandeja por USB
 
 Detén la instancia manual y ejecuta esto desde el directorio extraído:
 

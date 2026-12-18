@@ -1,12 +1,18 @@
 mod audio;
 mod bluetooth;
+mod config;
 mod doctor;
 mod dsp;
+mod instance;
+mod runtime;
 mod server;
+#[cfg(test)]
+mod test_support;
 mod tone;
+mod tray;
 mod usb;
 
-use clap::{Parser, Subcommand};
+use clap::{parser::ValueSource, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::{
     io,
     process::{ExitCode, Output, Stdio},
@@ -59,13 +65,18 @@ fn parse_gain_db(value: &str) -> Result<i32, String> {
     let db = value
         .parse::<f64>()
         .map_err(|_| "Ganancia no numérica".to_owned())?;
-    if !db.is_finite() || !(-24.0..=18.0).contains(&db) {
-        return Err("Ganancia fuera de −24 a +18 dB".into());
-    }
+    validate_gain_db(db)?;
     Ok((db * 1000.0).round() as i32)
 }
 
-#[derive(Subcommand)]
+fn validate_gain_db(db: f64) -> Result<(), String> {
+    if !db.is_finite() || !(-24.0..=18.0).contains(&db) {
+        return Err("Ganancia fuera de −24 a +18 dB".into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Subcommand)]
 enum Mode {
     /// Diagnosticar PipeWire, controles y transportes disponibles
     Doctor,
@@ -75,22 +86,70 @@ enum Mode {
     Bt,
     /// Escuchar en localhost sin gestionar ADB
     Serve,
+    /// Abrir MicLink en la bandeja del escritorio
+    Tray,
     /// Enviar un tono de 440 Hz a un servidor local
     TestTone,
 }
 
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Doctor => "doctor",
+            Self::Usb => "usb",
+            Self::Bt => "bt",
+            Self::Serve => "serve",
+            Self::Tray => "tray",
+            Self::TestTone => "test-tone",
+        }
+    }
+}
+
+impl Cli {
+    fn checked(matches: &ArgMatches) -> clap::error::Result<Self> {
+        let cli = Self::from_arg_matches(matches)?;
+        if cli.command == Some(Mode::Tray)
+            && ["port", "set_default", "rnnoise", "gain_db", "muted"]
+                .iter()
+                .any(|arg| matches.value_source(arg) == Some(ValueSource::CommandLine))
+        {
+            return Err(clap::Error::raw(clap::error::ErrorKind::ArgumentConflict,
+                "tray usa las preferencias de su menú o config.toml; no admite opciones de audio o puerto"));
+        }
+        Ok(cli)
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<ExitCode> {
-    let cli = Cli::parse();
+    let cli = Cli::checked(&Cli::command().get_matches()).unwrap_or_else(|error| error.exit());
     match cli.command.unwrap_or(Mode::Serve) {
         Mode::Doctor => return Ok(doctor::run().await),
         Mode::TestTone => tone::run(cli.port).await?,
         mode => {
-            server::run(
+            let signals = runtime::Signals::new()?;
+            let _lock = match instance::acquire(mode)? {
+                instance::Acquisition::Owned(lock) => lock,
+                instance::Acquisition::Busy(owner) => {
+                    let message = instance::busy_message(owner);
+                    if mode == Mode::Tray {
+                        instance::notify(&message).await;
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    eprintln!("{message}");
+                    return Ok(ExitCode::from(75));
+                }
+            };
+            if mode == Mode::Tray {
+                runtime::run_tray(signals).await?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            runtime::run_headless(
                 cli.port,
                 mode,
                 cli.set_default,
                 Arc::new(dsp::AudioControl::new(cli.muted, cli.rnnoise, cli.gain_db)),
+                signals,
             )
             .await?
         }

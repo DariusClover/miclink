@@ -55,6 +55,8 @@ jobs:
           package="$RUNNER_TEMP/miclink-linux-$RELEASE_TAG-x86_64-linux-gnu"
           install -Dm755 target/release/miclink-linux "$package/miclink-linux"
           install -Dm755 scripts/install.sh "$package/install.sh"
+          install -Dm644 packaging/linux/miclink.desktop "$package/miclink.desktop"
+          install -Dm644 packaging/icons/miclink.svg "$package/miclink.svg"
           install -Dm644 systemd/miclink-linux.service "$package/systemd/miclink-linux.service"
           mkdir -p dist
           tar -czf "dist/$(basename "$package").tar.gz" -C "$RUNNER_TEMP" "$(basename "$package")"
