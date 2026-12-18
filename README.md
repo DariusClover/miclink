@@ -4,6 +4,9 @@ MicLink convierte el micrófono de tu teléfono Android en una entrada de
 audio para Linux. Conecta el teléfono por USB o Bluetooth Classic y
 selecciona **MicLink Virtual Mic** en Discord, OBS o tu aplicación de audio.
 
+**MicLink 0.2.0 usa el protocolo v2**, incompatible con v1. Actualiza Android
+y Linux juntos. Ambos transportes conservan PCM S16LE mono a 48 kHz.
+
 ## Descarga e instalación
 
 Descarga ambos archivos desde la [última versión de MicLink](../../releases/latest).
@@ -17,11 +20,11 @@ Necesitas PipeWire y un gestor de sesión como WirePlumber. Instala `adb` para
 usar USB o activa BlueZ y un adaptador Bluetooth Classic para usar Bluetooth.
 
 Extrae el archivo y ejecuta el instalador dentro del directorio extraído.
-Sustituye `v0.1.0` por la versión que descargaste.
+Sustituye `v0.2.0` por la versión que descargaste.
 
 ```sh
-tar -xzf miclink-linux-v0.1.0-x86_64-linux-gnu.tar.gz
-cd miclink-linux-v0.1.0-x86_64-linux-gnu
+tar -xzf miclink-linux-v0.2.0-x86_64-linux-gnu.tar.gz
+cd miclink-linux-v0.2.0-x86_64-linux-gnu
 ./install.sh
 ```
 
@@ -86,6 +89,36 @@ usa `pactl` y recurre a `wpctl` si falta el ejecutable de `pactl`. La fuente ent
 espera una conexión y permanece disponible si el teléfono se desconecta.
 Pulsa **Detener** en Android o **Ctrl+C** en Linux para cerrar la sesión.
 
+### Silencio y procesamiento de voz
+
+Pulsa **Silenciar** desde Android para interrumpir el envío de voz sin cerrar
+la conexión. La captura se mantiene activa y el teléfono envía un control de
+estado cada segundo. Pulsa **Activar micrófono** para reanudar; el estado se
+conserva durante las reconexiones automáticas. **Detener** libera la captura.
+
+En Linux, los modos `serve`, `usb` y `bt` admiten estas opciones:
+
+- `--rnnoise` activa la reducción de ruido, apagada por defecto.
+- `--gain-db` ajusta la ganancia de −24 a +18 dB (0 dB por defecto).
+- `--muted` mantiene el silencio local aunque Android reactive su micrófono.
+
+```sh
+miclink-linux serve --rnnoise
+miclink-linux usb --rnnoise --gain-db 6
+miclink-linux bt --gain-db -3.5
+```
+
+Para medir CPU y p99 del procesamiento de RNNoise en hardware real (en
+particular el Celeron 1037U), compila Linux en release:
+
+```sh
+CARGO_BUILD_JOBS=2 cargo build --locked --release -p miclink-linux
+```
+
+Mide al menos 60 segundos por escenario y transporte. El presupuesto de
+procesamiento es 10 ms por bloque; verifica p99, uso de CPU, saturaciones,
+underruns, latencia y continuidad al silenciar y reactivar.
+
 ### Inicio automático por USB
 
 Detén la instancia manual y ejecuta esto desde el directorio extraído:
@@ -113,7 +146,7 @@ Configura estos secretos en **Settings → Secrets and variables → Actions**:
 - `ANDROID_KEY_PASSWORD` con la contraseña de la clave.
 
 Conserva la misma clave para que Android pueda actualizar instalaciones
-existentes. Al subir un tag estable como `v0.1.0`, GitHub Actions construye,
+existentes. Al subir un tag estable como `v0.2.0`, GitHub Actions construye,
 verifica y publica el APK firmado y el paquete Linux. El workflow también
 permite publicar un tag existente manualmente. Si dejas el campo **tag**
 vacío, genera artefactos de prueba para la revisión elegida y omite la

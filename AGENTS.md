@@ -46,6 +46,41 @@ Ambos transportes usan PCM S16LE mono a 48 kHz, igual que PipeWire.
 ## Reglas de seguridad y robustez en Rust
 
 - **Cero panics en tiempo de ejecución:** Está prohibido usar `.unwrap()`, `.expect()`, `panic!()` o indexación directa (`slice[i]`) fuera de tests en los tres crates. Usa propagación de errores con `?` o manejo explícito para que una desconexión USB/Bluetooth nunca cierre la aplicación.
-- **Validación de entrada en transportes:** Todo paquete recibido por ADB/TCP o RFCOMM/SPP debe validar su cabecera y longitud máxima permitida antes de reservar memoria para el payload. En v1 el máximo es de 1920 bytes y el perfil mono de 48 kHz exige exactamente 960 bytes. Una cabecera inválida termina la sesión. Al reconectar, reinicia el decodificador y el jitter buffer.
+- **Validación de entrada en transportes:** Todo paquete recibido por ADB/TCP o RFCOMM/SPP debe validar su cabecera y longitud máxima permitida antes de reservar memoria para el payload. En v2 el máximo es de 960 bytes, con exactamente 960 bytes para Audio y 2 para Control. Una cabecera inválida termina la sesión. Al reconectar, reinicia el decodificador y el jitter buffer.
 - **Auditoría de código `unsafe`:** Minimiza el uso de `unsafe` (solo permitido en bindings estrictos de PipeWire/FFI). Todo bloque `unsafe` requiere un comentario `// SAFETY:` explicando sus invariantes.
 - **Auditoría de dependencias:** Antes de añadir un nuevo crate a `Cargo.toml`, verifica que sea mantenido activamente y ejecuta `cargo audit` si está disponible en el sistema.
+
+## Contrato binario MicLink v2
+
+Este contrato sustituye la referencia v1 de la skill `miclink-binary-protocol`
+para USB y Bluetooth. Ambos transportes usan 48 kHz mono. V1 y v2 son
+incompatibles y ambos extremos deben actualizarse juntos.
+
+Cabecera fija de 27 bytes, sin padding, enteros y PCM little-endian.
+
+| Offset | Bytes | Campo | Audio | Control |
+|---:|---:|---|---|---|
+| 0 | 4 | magic | MLNK | MLNK |
+| 4 | 1 | version | 2 | 2 |
+| 5 | 4 | seq | secuencia PCM u32 | secuencia control u32 |
+| 9 | 8 | timestamp_us | tiempo monotónico de captura u64 | 0 |
+| 17 | 4 | sample_rate | 48000 | 0 |
+| 21 | 1 | channels | 1 | 0 |
+| 22 | 1 | frame_type | 0x01 | 0x02 |
+| 23 | 4 | payload_len | 960 | 2 |
+
+Audio contiene 480 muestras i16 (10 ms), total 987 bytes. Control contiene
+`MuteState` con opcode 0x01 y valor 0x00 (activo) o 0x01 (silenciado), total
+29 bytes. Cada conexión comienza con el control de estado actual, seq 0.
+Audio y Control tienen secuencias independientes que avanzan modularmente,
+incluidos los keepalives de silencio cada segundo. El timestamp de audio
+incluye los intervalos silenciados. Al reanudar, el primer PCM nuevo establece
+la base del jitter. Descartar duplicados, atrasados y distancia 0x80000000.
+
+Validar magic y versión a los cinco bytes, después tipo, longitud exacta,
+máximo, perfil y campos reservados antes de copiar payload a un buffer fijo
+de 960 bytes. Validar opcode y valor booleano antes de emitir Control.
+Ante error devolver InvalidData y cerrar la sesión sin resincronizar;
+una versión incompatible con magic válido informa la versión esperada y
+recibida. EOF parcial es UnexpectedEof. Reiniciar decoder y jitter al
+reconectar.

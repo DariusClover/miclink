@@ -21,8 +21,8 @@ android {
         applicationId = "org.miclink.app"
         minSdk = 27
         targetSdk = 35
-        versionCode = providers.gradleProperty("miclinkVersionCode").map { it.toInt() }.getOrElse(1)
-        versionName = providers.gradleProperty("miclinkVersionName").getOrElse("0.1.0")
+        versionCode = providers.gradleProperty("miclinkVersionCode").map { it.toInt() }.getOrElse(2001)
+        versionName = providers.gradleProperty("miclinkVersionName").getOrElse("0.2.0")
         ndk { abiFilters += "arm64-v8a" }
     }
 

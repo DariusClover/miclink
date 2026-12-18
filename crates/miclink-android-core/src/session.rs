@@ -1,7 +1,7 @@
+use crate::outbound::{Desired, OutboundQueue};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender},
         Arc, Mutex, MutexGuard, PoisonError,
     },
     thread,
@@ -25,6 +25,7 @@ pub struct Stats {
     pub overruns: u64,
     pub connection_state: ConnectionState,
     pub last_error: Option<String>,
+    pub muted: bool,
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -39,7 +40,7 @@ pub enum StartError {
 
 pub(super) enum Transport {
     Tcp(String, u16),
-    External(SyncSender<Vec<u8>>),
+    External(Arc<OutboundQueue>),
 }
 
 // These locks protect replaceable values, never raw resources. Keep shutdown
@@ -48,7 +49,13 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-type Chunks = Arc<Mutex<Receiver<Vec<u8>>>>;
+type Chunks = Arc<OutboundQueue>;
+pub(super) static DESIRED: AtomicU64 = AtomicU64::new(0);
+
+#[uniffi::export]
+pub fn set_muted(muted: bool) {
+    Desired::set(&DESIRED, muted);
+}
 static CHUNKS: Mutex<Option<Chunks>> = Mutex::new(None);
 
 #[uniffi::export]
@@ -63,18 +70,25 @@ pub fn protocol_version() -> u8 {
 
 #[uniffi::export]
 pub fn start_external_stream() -> Result<(), StartError> {
-    let (tx, rx) = mpsc::sync_channel(8);
-    start(Transport::External(tx), Some(Arc::new(Mutex::new(rx))))
+    let queue = Arc::new(OutboundQueue::new());
+    start(Transport::External(queue.clone()), Some(queue))
 }
 
 #[uniffi::export]
 pub fn poll_encoded_chunk(timeout_ms: u32) -> Option<Vec<u8>> {
     // Never hold the lifecycle lock while waiting for the producer.
     let chunks = lock(&CHUNKS).clone()?;
-    let receiver = chunks.try_lock().ok()?;
-    receiver
-        .recv_timeout(Duration::from_millis(timeout_ms.into()))
-        .ok()
+    let (frame, discarded) = chunks.poll(Duration::from_millis(timeout_ms.into()), &DESIRED);
+    if discarded != 0 {
+        let active = lock(&CHUNKS);
+        if active
+            .as_ref()
+            .is_some_and(|queue| Arc::ptr_eq(queue, &chunks))
+        {
+            OVERRUNS.fetch_add(discarded as u64, Ordering::Relaxed);
+        }
+    }
+    frame
 }
 
 // Lifecycle transitions are serialized here. The audio callback only sees atomics.
@@ -111,7 +125,9 @@ fn start(transport: Transport, chunks: Option<Chunks>) -> Result<(), StartError>
         .spawn(move || {
             let result = super::capture::run(transport);
             let mut status = lock(&STATUS);
-            *lock(&CHUNKS) = None;
+            if let Some(queue) = lock(&CHUNKS).take() {
+                queue.close();
+            }
             *status = if CANCEL.load(Ordering::Acquire) {
                 (ConnectionState::Idle, None)
             } else {
@@ -149,7 +165,9 @@ pub fn stop_stream() {
         ConnectionState::Connecting | ConnectionState::Streaming
     ) {
         status.0 = ConnectionState::Stopping;
-        *lock(&CHUNKS) = None;
+        if let Some(queue) = lock(&CHUNKS).take() {
+            queue.close();
+        }
         CANCEL.store(true, Ordering::Release);
     }
 }
@@ -164,5 +182,6 @@ pub fn get_stats() -> Stats {
         overruns: OVERRUNS.load(Ordering::Relaxed),
         connection_state: status.0,
         last_error: status.1.clone(),
+        muted: Desired::load(&DESIRED).muted(),
     }
 }

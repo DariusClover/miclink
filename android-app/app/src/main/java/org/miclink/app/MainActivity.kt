@@ -23,6 +23,7 @@ import android.widget.Toast
 import org.miclink.core.ConnectionState
 import org.miclink.core.getStats
 import org.miclink.core.protocolVersion
+import org.miclink.core.setMuted
 
 class MainActivity : Activity() {
     private lateinit var mode: RadioGroup
@@ -36,31 +37,40 @@ class MainActivity : Activity() {
     private lateinit var port: EditText
     private lateinit var toggle: Button
     private lateinit var stats: TextView
+    private lateinit var mute: Button
     private val handler = Handler(Looper.getMainLooper())
     private val refresh = object : Runnable {
         override fun run() {
-            val current = getStats()
-            val sender = MiclinkService.sender
-            val ready = sender == null && current.connectionState in setOf(ConnectionState.IDLE, ConnectionState.DISCONNECTED)
-            for (i in 0 until mode.childCount) mode.getChildAt(i).isEnabled = ready
-            devices.isEnabled = ready
-            host.isEnabled = ready
-            port.isEnabled = ready
-            toggle.isEnabled = sender != null || current.connectionState != ConnectionState.STOPPING
-            toggle.text = if (ready) "Iniciar" else "Detener"
-            val state = sender?.status ?: when (current.connectionState) {
-                ConnectionState.IDLE -> "Detenido"
-                ConnectionState.CONNECTING -> "Conectando"
-                ConnectionState.STREAMING -> "Transmitiendo"
-                ConnectionState.STOPPING -> "Deteniendo"
-                ConnectionState.DISCONNECTED -> "Desconectado"
-            }
-            stats.text = listOfNotNull(state, current.lastError, "Paquetes: ${current.packetsSent}",
-                "Desbordamientos: ${current.overruns}",
-                "Reinicios de audio: ${current.audioRestarts}",
-                if (bluetooth) null else "Reconexiones TCP: ${current.tcpReconnects}").joinToString("\n")
+            refreshState()
             handler.postDelayed(this, 500)
         }
+    }
+
+    private fun refreshState() {
+        val current = getStats()
+        val sender = MiclinkService.sender
+        val ready = sender == null && current.connectionState in setOf(ConnectionState.IDLE, ConnectionState.DISCONNECTED)
+        for (i in 0 until mode.childCount) mode.getChildAt(i).isEnabled = ready
+        devices.isEnabled = ready
+        host.isEnabled = ready
+        port.isEnabled = ready
+        toggle.isEnabled = sender != null || current.connectionState != ConnectionState.STOPPING
+        toggle.text = if (ready) "Iniciar" else "Detener"
+        val state = sender?.status ?: when (current.connectionState) {
+            ConnectionState.IDLE -> "Detenido"
+            ConnectionState.CONNECTING -> "Conectando"
+            ConnectionState.STREAMING -> "Transmitiendo"
+            ConnectionState.STOPPING -> "Deteniendo"
+            ConnectionState.DISCONNECTED -> "Desconectado"
+        }
+        val active = !MiclinkService.stopping && (sender != null || current.connectionState in setOf(ConnectionState.CONNECTING, ConnectionState.STREAMING))
+        mute.isEnabled = active
+        mute.text = if (current.muted && active) "Activar micrófono" else "Silenciar"
+        val microphone = if (!active) null else if (current.muted) "Micrófono silenciado" else "Micrófono activo"
+        stats.text = listOfNotNull(state, microphone, current.lastError, "Paquetes: ${current.packetsSent}",
+            "Desbordamientos: ${current.overruns}",
+            "Reinicios de audio: ${current.audioRestarts}",
+            if (bluetooth) null else "Reconexiones TCP: ${current.tcpReconnects}").joinToString("\n")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -83,6 +93,11 @@ class MainActivity : Activity() {
         port = findViewById(R.id.port)
         toggle = findViewById(R.id.toggle)
         stats = findViewById(R.id.stats)
+        mute = findViewById(R.id.mute)
+        mute.setOnClickListener {
+            setMuted(!getStats().muted)
+            refreshState()
+        }
         findViewById<Button>(R.id.batterySettings).setOnClickListener {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
         }

@@ -20,17 +20,21 @@ import org.miclink.core.ConnectionState
 import org.miclink.core.getStats
 import org.miclink.core.startStream
 import org.miclink.core.stopStream
+import org.miclink.core.setMuted
 
 class MiclinkService : Service() {
     companion object {
         const val STOP = "org.miclink.app.STOP"
         var sender: BluetoothSender? = null
             private set
+        var stopping = false
+            private set
         private const val CHANNEL = "microphone"
     }
 
     private val handler = Handler(Looper.getMainLooper())
     private var started = false
+    private var notificationText = ""
     private val wakeLock by lazy {
         requireNotNull(getSystemService(PowerManager::class.java))
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MicLink:Streaming")
@@ -43,6 +47,7 @@ class MiclinkService : Service() {
     }
 
     private fun stopCapture() {
+        stopping = true
         sender?.cancel()
         updateWakeLock(false)
         if (started) stopStream()
@@ -51,6 +56,19 @@ class MiclinkService : Service() {
     private val monitor = object : Runnable {
         override fun run() {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) stopCapture()
+            val current = getStats()
+            val microphone = if (current.muted) "Micrófono silenciado" else "Micrófono activo"
+            val reconnecting = sender?.status?.let { !it.startsWith("Transmitiendo") }
+                ?: (current.connectionState == ConnectionState.CONNECTING)
+            val text = when {
+                stopping -> "Deteniendo"
+                reconnecting -> "Reconectando · $microphone"
+                else -> microphone
+            }
+            if (text != notificationText) {
+                notificationText = text
+                getSystemService(NotificationManager::class.java)?.notify(1, notification(text))
+            }
             sender?.let {
                 if (Build.VERSION.SDK_INT >= 31 &&
                     checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
@@ -58,13 +76,24 @@ class MiclinkService : Service() {
                 if (it.isAlive) handler.postDelayed(this, 250) else stopSelf()
                 return
             }
-            val state = getStats().connectionState
+            val state = current.connectionState
             updateWakeLock(state == ConnectionState.STREAMING)
             when (state) {
                 ConnectionState.DISCONNECTED, ConnectionState.IDLE -> stopSelf()
                 else -> handler.postDelayed(this, 250)
             }
         }
+    }
+
+    private fun notification(text: String): Notification {
+        val pendingFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val stop = PendingIntent.getService(this, 1, Intent(this, MiclinkService::class.java).setAction(STOP), pendingFlags)
+        val show = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), pendingFlags)
+        return Notification.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_mic).setContentTitle("MicLink")
+            .setContentText(text).setOngoing(true)
+            .setContentIntent(show).addAction(android.R.drawable.ic_media_pause, "Detener", stop).build()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -77,19 +106,15 @@ class MiclinkService : Service() {
         try {
             val manager = requireNotNull(getSystemService(NotificationManager::class.java))
             manager.createNotificationChannel(NotificationChannel(CHANNEL, "Micrófono", NotificationManager.IMPORTANCE_LOW))
-            val pendingFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            val stop = PendingIntent.getService(this, 1, Intent(this, MiclinkService::class.java).setAction(STOP), pendingFlags)
-            val show = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), pendingFlags)
-            val notification = Notification.Builder(this, CHANNEL)
-                .setSmallIcon(R.drawable.ic_stat_mic).setContentTitle("MicLink")
-                .setContentText("Servicio de micrófono activo").setOngoing(true)
-                .setContentIntent(show).addAction(android.R.drawable.ic_media_pause, "Detener", stop).build()
+            notificationText = "Micrófono activo"
+            val notification = notification(notificationText)
             if (Build.VERSION.SDK_INT >= 30) {
                 startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
             } else {
                 startForeground(1, notification)
             }
+            stopping = false
+            setMuted(false)
             val address = intent.getStringExtra("address")
             if (address != null) {
                 val adapter = requireNotNull(getSystemService(BluetoothManager::class.java)?.adapter)
@@ -121,6 +146,7 @@ class MiclinkService : Service() {
         handler.removeCallbacks(monitor)
         stopCapture()
         sender = null
+        stopping = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
