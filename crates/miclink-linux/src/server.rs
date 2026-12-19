@@ -19,98 +19,248 @@ use tokio::{
     io::AsyncReadExt,
     net::TcpListener,
     process::Command,
-    signal::unix::{signal, SignalKind},
-    sync::oneshot,
+    sync::{oneshot, watch},
+    task::JoinHandle,
     time,
 };
+use tokio_util::sync::CancellationToken;
 
-pub async fn run(
-    port: u16,
-    mode: Mode,
-    set_default: bool,
-    control: Arc<AudioControl>,
-) -> io::Result<()> {
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let manage_usb = matches!(mode, Mode::Usb);
-    let (listener, transport) = if matches!(mode, Mode::Bt) {
-        eprintln!("MicLink Virtual Mic · miclink.source · Bluetooth Classic");
-        (None, "RFCOMM")
-    } else {
-        let listener = TcpListener::bind(("127.0.0.1", port)).await?;
-        eprintln!("MicLink Virtual Mic · 127.0.0.1:{port}");
-        (Some(listener), "TCP")
-    };
-    let (producer, consumer) = HeapRb::<i16>::new(8 * SAMPLES).split();
-    let stats = Arc::new(audio::Shared::default());
-    let (published, node) = oneshot::channel();
-    let output = audio::Output::new(consumer, stats.clone(), set_default.then_some(published));
-    let (quit, commands) = pipewire::channel::channel();
-    let (done, stopped) = oneshot::channel();
-    let worker = thread::Builder::new()
-        .name("miclink-pipewire".into())
-        .spawn(move || {
-            let result = audio::run(output, commands).map_err(|e| io::Error::other(e.to_string()));
-            let _ = done.send(());
-            result
-        })?;
-    let (stop, cancel) = oneshot::channel();
-    let monitor = manage_usb.then(|| tokio::spawn(usb::monitor(port, cancel)));
-    let mut input = Input {
-        producer,
-        written: 0,
-        stats: &stats,
-        control,
-    };
-    let result = tokio::select! {
-        r = async {
-            match listener {
-                Some(tcp) => loop {
-                    match tcp.accept().await {
-                        Ok((socket, _)) => input.receive(socket).await,
-                        Err(e) => {
-                            eprintln!("TCP accept: {e}");
-                            time::sleep(time::Duration::from_millis(250)).await;
-                        }
-                    }
-                },
-                None => bluetooth::listen(&mut input).await,
-            }
-        } => r,
-        _ = interrupt.recv() => Ok(()),
-        _ = terminate.recv() => Ok(()),
-        _ = report(&stats, transport) => Ok(()),
-        r = async {
-            let id = node.await.map_err(|_| io::Error::other("PipeWire cerró antes de publicar miclink.source"))?;
-            select_default(id).await?;
-            eprintln!("Entrada predeterminada: MicLink Virtual Mic");
-            std::future::pending().await
-        }, if set_default => r,
-        _ = stopped => Ok(()),
-    };
-    let _ = quit.send(());
-    if matches!(mode, Mode::Bt) {
-        // ProfileHandle schedules UnregisterProfile on the Tokio runtime on drop.
-        tokio::task::yield_now().await;
-    }
-    let _ = stop.send(());
-    if let Some(task) = monitor {
-        task.await?;
-    }
-    worker
-        .join()
-        .map_err(|_| io::Error::other("PipeWire thread panicked"))??;
-    eprintln!(
-        "PipeWire underruns: {}, missing buffers: {}, sequence gaps: {}, overruns: {}",
-        stats.underruns.load(Ordering::Relaxed),
-        stats.missing_buffers.load(Ordering::Relaxed),
-        stats.gaps.load(Ordering::Relaxed),
-        stats.overruns.load(Ordering::Relaxed)
-    );
-    result
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConnectionState {
+    Waiting,
+    AwaitControl,
+    Connected { remote_muted: bool },
+    Error(String),
 }
 
-async fn select_default(node_id: u32) -> io::Result<()> {
+pub struct Source {
+    pub stats: Arc<audio::Shared>,
+    pub node: oneshot::Receiver<u32>,
+    pub stopped: oneshot::Receiver<()>,
+    quit: Box<dyn FnOnce() + Send>,
+    worker: thread::JoinHandle<io::Result<()>>,
+}
+
+impl Source {
+    pub fn start(
+        control: Arc<AudioControl>,
+        state: watch::Sender<ConnectionState>,
+        publish_node: bool,
+    ) -> io::Result<(Self, Input)> {
+        let (producer, consumer) = HeapRb::<i16>::new(8 * SAMPLES).split();
+        let stats = Arc::new(audio::Shared::default());
+        let (published, node) = oneshot::channel();
+        let output = audio::Output::new(consumer, stats.clone(), publish_node.then_some(published));
+        let (quit, commands) = pipewire::channel::channel();
+        let (done, stopped) = oneshot::channel();
+        let worker = thread::Builder::new()
+            .name("miclink-pipewire".into())
+            .spawn(move || {
+                let result =
+                    audio::run(output, commands).map_err(|e| io::Error::other(e.to_string()));
+                let _ = done.send(());
+                result
+            })?;
+        let input = Input {
+            producer,
+            written: 0,
+            stats: stats.clone(),
+            control,
+            state,
+        };
+        let quit = Box::new(move || {
+            let _ = quit.send(());
+        });
+        Ok((
+            Self {
+                stats,
+                node,
+                stopped,
+                quit,
+                worker,
+            },
+            input,
+        ))
+    }
+
+    pub async fn shutdown(self) -> io::Result<()> {
+        (self.quit)();
+        let result = tokio::task::spawn_blocking(move || {
+            self.worker
+                .join()
+                .map_err(|_| io::Error::other("PipeWire thread panicked"))?
+        })
+        .await?;
+        eprintln!(
+            "PipeWire underruns: {}, missing buffers: {}, sequence gaps: {}, overruns: {}",
+            self.stats.underruns.load(Ordering::Relaxed),
+            self.stats.missing_buffers.load(Ordering::Relaxed),
+            self.stats.gaps.load(Ordering::Relaxed),
+            self.stats.overruns.load(Ordering::Relaxed)
+        );
+        result
+    }
+
+    #[cfg(test)]
+    pub fn fake(
+        control: Arc<AudioControl>,
+        state: watch::Sender<ConnectionState>,
+        log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    ) -> (Self, Input, oneshot::Sender<()>) {
+        let (producer, _consumer) = HeapRb::<i16>::new(8 * SAMPLES).split();
+        let stats = Arc::new(audio::Shared::default());
+        let input = Input {
+            producer,
+            written: 0,
+            stats: stats.clone(),
+            control,
+            state,
+        };
+        let (published, node) = oneshot::channel();
+        published.send(42).unwrap();
+        let (done, stopped) = oneshot::channel();
+        let (quit_tx, quit_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            quit_rx.recv().map_err(io::Error::other)?;
+            log.lock().unwrap().push("source");
+            Ok(())
+        });
+        let quit = Box::new(move || {
+            let _ = quit_tx.send(());
+        });
+        (
+            Self {
+                stats,
+                node,
+                stopped,
+                quit,
+                worker,
+            },
+            input,
+            done,
+        )
+    }
+}
+
+pub enum Cleanup {
+    Usb(usb::Tunnel),
+    Bluetooth(bluetooth::PendingProfile),
+    Unconfirmed(String),
+    #[cfg(test)]
+    Mock(Box<dyn FnMut() -> io::Result<()> + Send>),
+}
+
+impl Cleanup {
+    pub async fn retry(&mut self) -> io::Result<()> {
+        match self {
+            Self::Usb(tunnel) => tunnel.remove().await,
+            Self::Bluetooth(profile) => profile.confirm().await,
+            Self::Unconfirmed(error) => Err(io::Error::other(error.clone())),
+            #[cfg(test)]
+            Self::Mock(retry) => retry(),
+        }
+    }
+}
+
+pub struct TransportExit {
+    pub input: Input,
+    pub error: Option<io::Error>,
+    pub cleanup: Option<Cleanup>,
+}
+
+pub struct TransportTask {
+    pub cancel: CancellationToken,
+    pub ready: Option<oneshot::Receiver<()>>,
+    pub task: JoinHandle<TransportExit>,
+}
+
+impl TransportTask {
+    pub fn start(mut input: Input, mode: Mode, port: u16, retry_initial: bool) -> Self {
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let (ready_tx, ready) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let (error, cleanup) = if token.is_cancelled() {
+                (None, None)
+            } else if mode == Mode::Bt {
+                bluetooth::listen(&mut input, &token, ready_tx, retry_initial).await
+            } else {
+                tcp_transport(&mut input, port, mode == Mode::Usb, &token, ready_tx).await
+            };
+            input.disconnect();
+            TransportExit {
+                input,
+                error,
+                cleanup,
+            }
+        });
+        Self {
+            cancel,
+            ready: Some(ready),
+            task,
+        }
+    }
+}
+
+async fn tcp_transport(
+    input: &mut Input,
+    port: u16,
+    manage_usb: bool,
+    cancel: &CancellationToken,
+    ready: oneshot::Sender<()>,
+) -> (Option<io::Error>, Option<Cleanup>) {
+    let tcp = match TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(tcp) => tcp,
+        Err(e) => return (Some(e), None),
+    };
+    eprintln!("MicLink Virtual Mic · 127.0.0.1:{port}");
+    let monitor =
+        manage_usb.then(|| tokio::spawn(usb::monitor(port, cancel.clone(), input.state.clone())));
+    let _ = ready.send(());
+    serve_tcp(input, tcp, cancel).await;
+    input.disconnect();
+    if let Some(monitor) = monitor {
+        match monitor.await {
+            Ok((tunnel, Err(e))) => return (Some(e), Some(Cleanup::Usb(tunnel))),
+            Err(e) => {
+                return (
+                    Some(io::Error::other(e.to_string())),
+                    Some(Cleanup::Unconfirmed(e.to_string())),
+                )
+            }
+            Ok((_, Ok(()))) => {}
+        }
+    }
+    (None, None)
+}
+
+async fn serve_tcp(input: &mut Input, tcp: TcpListener, cancel: &CancellationToken) {
+    loop {
+        let accepted = tokio::select! {
+            _ = cancel.cancelled() => break,
+            accepted = tcp.accept() => accepted,
+        };
+        match accepted {
+            Ok((socket, _)) => {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = input.receive(socket) => {},
+                }
+            }
+            Err(e) => {
+                eprintln!("TCP accept: {e}");
+                input.set_state(ConnectionState::Error(e.to_string()));
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = time::sleep(time::Duration::from_millis(250)) => {},
+                }
+            }
+        }
+    }
+    input.disconnect();
+}
+
+pub async fn select_default(node_id: u32) -> io::Result<()> {
     select_with(node_id, Path::new("pactl"), Path::new("wpctl")).await
 }
 
@@ -146,7 +296,7 @@ async fn select_with(node_id: u32, pactl: &Path, wpctl: &Path) -> io::Result<()>
     }
 }
 
-async fn report(stats: &audio::Shared, transport: &str) {
+pub async fn report(stats: &audio::Shared, transport: &str) {
     loop {
         time::sleep(time::Duration::from_secs(5)).await;
         let state = if stats.connected.load(Ordering::Relaxed) {
@@ -164,25 +314,43 @@ async fn report(stats: &audio::Shared, transport: &str) {
     }
 }
 
-pub struct Input<'a> {
+pub struct Input {
     producer: HeapProd<i16>,
     written: u64,
-    stats: &'a audio::Shared,
+    stats: Arc<audio::Shared>,
     control: Arc<AudioControl>,
+    state: watch::Sender<ConnectionState>,
 }
 
-impl Input<'_> {
+impl Input {
+    #[cfg(test)]
+    pub fn test_write(&mut self, sample: i16) -> u64 {
+        self.written += self.producer.push_slice(&[sample]) as u64;
+        self.written
+    }
+    pub fn set_state(&self, state: ConnectionState) {
+        self.state.send_if_modified(|current| {
+            if *current == state {
+                return false;
+            }
+            *current = state;
+            true
+        });
+    }
+
     pub async fn receive(&mut self, socket: impl tokio::io::AsyncRead + Unpin) {
         self.stats
             .session_start
             .store(self.written, Ordering::Release);
         self.stats.connected.store(true, Ordering::Relaxed);
+        self.set_state(ConnectionState::AwaitControl);
         if let Err(err) = session(
             socket,
             &mut self.producer,
             &mut self.written,
-            self.stats,
+            &self.stats,
             &self.control,
+            Some(&self.state),
         )
         .await
         {
@@ -192,7 +360,8 @@ impl Input<'_> {
     }
 
     pub fn disconnect(&self) {
-        self.control.set_remote_muted(true);
+        self.control.set_remote_muted(false);
+        self.set_state(ConnectionState::Waiting);
         self.stats.connected.store(false, Ordering::Relaxed);
         self.stats
             .session_start
@@ -287,7 +456,7 @@ impl<'a> Playout<'a> {
         control: &'a AudioControl,
         now: Instant,
     ) -> Self {
-        control.set_remote_muted(true);
+        control.set_remote_muted(false);
         Self {
             reception: Reception::new(now),
             processor: Processor::new(control.snapshot()),
@@ -300,6 +469,7 @@ impl<'a> Playout<'a> {
     }
 
     fn sync(&mut self, settings: Settings, initial: bool) {
+        self.processor.release_disabled_noise(settings);
         if self.effective_muted == settings.muted {
             return;
         }
@@ -315,6 +485,12 @@ impl<'a> Playout<'a> {
             self.processor.resume();
         }
         self.effective_muted = settings.muted;
+    }
+
+    fn settings(&self) -> Settings {
+        let mut settings = self.control.snapshot();
+        settings.muted |= self.reception.remote_muted.is_none();
+        settings
     }
 
     fn receive(&mut self, frame: Frame<'_>, now: Instant) -> io::Result<()> {
@@ -335,7 +511,7 @@ impl<'a> Playout<'a> {
                 );
             }
         }
-        self.sync(self.control.snapshot(), previous.is_none());
+        self.sync(self.settings(), previous.is_none());
         Ok(())
     }
 
@@ -351,7 +527,7 @@ impl<'a> Playout<'a> {
         if now.duration_since(self.reception.last_activity) >= time::Duration::from_secs(3) {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let settings = self.control.snapshot();
+        let settings = self.settings();
         self.sync(settings, false);
         if self.reception.remote_muted != Some(false) {
             self.replenish_silence();
@@ -389,6 +565,7 @@ async fn session(
     written: &mut u64,
     stats: &audio::Shared,
     control: &AudioControl,
+    state: Option<&watch::Sender<ConnectionState>>,
 ) -> io::Result<()> {
     let mut decoder = Decoder::new();
     let mut playout = Playout::new(producer, written, stats, control, Instant::now());
@@ -410,7 +587,15 @@ async fn session(
                     let input = bytes.get(..n).ok_or(io::ErrorKind::InvalidData)?;
                     let mut result = Ok(());
                     decoder.feed(input, |frame| {
-                        if result.is_ok() { result = playout.receive(frame, received); }
+                        if result.is_ok() {
+                            let previous = playout.reception.remote_muted;
+                            result = playout.receive(frame, received);
+                            if result.is_ok() && previous != playout.reception.remote_muted {
+                                if let (Some(state), Some(remote_muted)) = (state, playout.reception.remote_muted) {
+                                    state.send_replace(ConnectionState::Connected { remote_muted });
+                                }
+                            }
+                        }
                     })?;
                     result?;
                 }
@@ -427,6 +612,64 @@ async fn session(
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn cancel_tcp_accept_and_partial_read_preserves_producer() -> io::Result<()> {
+        use tokio::net::TcpStream;
+        let stats = Arc::new(audio::Shared::default());
+        let (producer, mut consumer) = HeapRb::<i16>::new(8 * SAMPLES).split();
+        let control = Arc::new(AudioControl::new(false, false, 3000));
+        let (state, mut changed) = watch::channel(ConnectionState::Waiting);
+        let mut input = Input {
+            producer,
+            written: 0,
+            stats: stats.clone(),
+            control: control.clone(),
+            state,
+        };
+        assert_eq!(input.test_write(1234), 1);
+        for partial in [false, true] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let addr = listener.local_addr()?;
+            let stop = CancellationToken::new();
+            let serving = serve_tcp(&mut input, listener, &stop);
+            let client = async {
+                if partial {
+                    let mut socket = TcpStream::connect(addr).await?;
+                    socket.write_all(b"MLNK").await?;
+                    time::timeout(
+                        time::Duration::from_secs(2),
+                        changed.wait_for(|state| *state == ConnectionState::AwaitControl),
+                    )
+                    .await?
+                    .map_err(io::Error::other)?;
+                    assert!(!control.remote_muted());
+                    stop.cancel();
+                } else {
+                    stop.cancel();
+                }
+                Ok::<_, io::Error>(())
+            };
+            let (_, result) = time::timeout(time::Duration::from_secs(3), async {
+                tokio::join!(serving, client)
+            })
+            .await?;
+            result?;
+            assert_eq!(stats.session_start.load(Ordering::Acquire), input.written);
+            assert!(!stats.connected.load(Ordering::Relaxed));
+            assert!(!control.remote_muted());
+            TcpListener::bind(addr).await?;
+        }
+        assert_eq!(
+            consumer.skip(input.written as usize),
+            input.written as usize
+        );
+        assert!(consumer.is_empty());
+        let written = input.written;
+        assert_eq!(input.test_write(5678), written + 1);
+        assert_eq!(consumer.try_pop(), Some(5678));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn default_source_retries_and_falls_back_only_for_missing_pactl() -> io::Result<()> {
@@ -741,7 +984,7 @@ exit 1"#,
         let mut written = 0;
         let control = AudioControl::new(false, false, 0);
         let result = tokio::select! {
-            result = session(socket, &mut producer, &mut written, &stats, &control) => result,
+            result = session(socket, &mut producer, &mut written, &stats, &control, None) => result,
             _ = async {
                 for byte in b"MLNK" {
                     writer.write_all(&[*byte]).await?;
@@ -765,13 +1008,14 @@ exit 1"#,
         reason = "fixed test fixture"
     )]
     async fn l08_fragmented_reconnect_resets_decoder_and_sequence() {
-        let stats = audio::Shared::default();
+        let stats = Arc::new(audio::Shared::default());
         let (producer, mut consumer) = HeapRb::<i16>::new(8 * SAMPLES).split();
         let mut input = Input {
             producer,
             written: 0,
-            stats: &stats,
+            stats: stats.clone(),
             control: Arc::new(AudioControl::new(false, false, 0)),
+            state: watch::channel(ConnectionState::Waiting).0,
         };
         let mut frame = Vec::new();
         Frame::Audio {

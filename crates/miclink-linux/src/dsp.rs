@@ -23,7 +23,7 @@ impl AudioControl {
     pub fn new(local_muted: bool, rnnoise_enabled: bool, gain_mdb: i32) -> Self {
         let control = Self {
             local_muted: AtomicBool::new(false),
-            remote_muted: AtomicBool::new(true),
+            remote_muted: AtomicBool::new(false),
             rnnoise_enabled: AtomicBool::new(rnnoise_enabled),
             gain_mdb: AtomicI32::new(0),
         };
@@ -41,6 +41,10 @@ impl AudioControl {
             .store(gain_mdb.clamp(-24_000, 18_000), Ordering::Relaxed);
     }
 
+    pub fn set_rnnoise_enabled(&self, enabled: bool) {
+        self.rnnoise_enabled.store(enabled, Ordering::Relaxed);
+    }
+
     pub fn set_remote_muted(&self, muted: bool) {
         self.remote_muted.store(muted, Ordering::Relaxed);
     }
@@ -49,9 +53,13 @@ impl AudioControl {
         self.local_muted.load(Ordering::Relaxed)
     }
 
+    pub fn remote_muted(&self) -> bool {
+        self.remote_muted.load(Ordering::Relaxed)
+    }
+
     pub fn snapshot(&self) -> Settings {
         Settings {
-            muted: self.local_muted() || self.remote_muted.load(Ordering::Relaxed),
+            muted: self.local_muted() || self.remote_muted(),
             rnnoise: self.rnnoise_enabled.load(Ordering::Relaxed),
             gain_mdb: self.gain_mdb.load(Ordering::Relaxed),
         }
@@ -114,18 +122,17 @@ impl Processor {
     }
 
     pub fn process(&mut self, samples: &Block, settings: Settings) -> &Block {
+        self.release_disabled_noise(settings);
         if settings.muted {
             self.output.fill(0);
             return &self.output;
         }
-        if settings.rnnoise && self.reset_pending {
+        if settings.rnnoise && (self.reset_pending || self.noise.is_none()) {
             self.noise = Some(DenoiseState::new());
             #[cfg(test)]
             {
                 self.creations += 1;
             }
-        } else if !settings.rnnoise {
-            self.noise = None;
         }
         self.reset_pending = false;
         if self.gain_mdb != settings.gain_mdb {
@@ -157,6 +164,12 @@ impl Processor {
             self.last_output = *output;
         }
         &self.output
+    }
+
+    pub fn release_disabled_noise(&mut self, settings: Settings) {
+        if !settings.rnnoise {
+            self.noise = None;
+        }
     }
 
     /// A missing interval must be silent without advancing RNNoise or the rise.
@@ -316,5 +329,30 @@ mod tests {
         disabled.resume();
         disabled.process(&voice(0), settings(false, 0));
         assert_eq!(disabled.creations, 0);
+    }
+
+    #[test]
+    fn live_rnnoise_activation_and_disable() {
+        let control = AudioControl::new(false, false, 3000);
+        let mut processor = Processor::new(control.snapshot());
+        processor.process(&voice(0), control.snapshot());
+        assert_eq!(processor.creations, 0);
+        control.set_rnnoise_enabled(true);
+        processor.process(&voice(1), control.snapshot());
+        assert_eq!(processor.creations, 1);
+        assert_eq!(processor.frames_processed, 1);
+        control.set_rnnoise_enabled(false);
+        control.set_local_muted(true);
+        processor.process(&voice(2), control.snapshot());
+        assert!(processor.noise.is_none());
+        control.set_rnnoise_enabled(true);
+        processor.process(&voice(3), control.snapshot());
+        assert_eq!(processor.creations, 1);
+        control.set_local_muted(false);
+        processor.resume();
+        processor.process(&voice(4), control.snapshot());
+        assert_eq!(processor.creations, 2);
+        assert_eq!(processor.frames_processed, 2);
+        assert_eq!(processor.gain_mdb, 3000);
     }
 }

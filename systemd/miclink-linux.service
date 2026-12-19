@@ -8,6 +8,7 @@ Wants=pipewire.service
 ExecStart=%h/.local/bin/miclink-linux usb
 Restart=always
 RestartSec=2
+RestartPreventExitStatus=75
 
 [Install]
 WantedBy=default.target

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=MicLink
+Comment=Usa el micrófono de tu teléfono Android en Linux por USB o Bluetooth
+Exec=miclink-linux tray
+Icon=miclink
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;
+Keywords=microphone;mic;audio;pipewire;android;bluetooth;usb;
+StartupNotify=false

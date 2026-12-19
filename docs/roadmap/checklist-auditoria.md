@@ -38,6 +38,19 @@ umbral de reposición aprobado de 960 muestras.
 - [ ] **Instancia única y cambio de modo sin tirar PipeWire:** Aplica lockfile exclusivo y cancela solo la tarea Tokio del transporte al alternar USB y Bluetooth.
 - [ ] **Integración de escritorio y paquete Arch:** Instala binario, `miclink.desktop`, `miclink.svg` y unidad systemd en `PKGBUILD` e `install.sh`.
 
+La verificación automatizada de Linux 0.3.0 superó 66 pruebas (54 unitarias
+de Linux, 2 de integración y 10 del protocolo). La compilación, Clippy,
+el formato y el build release con Rust 1.100.1 y dos jobs finalizaron
+correctamente. El árbol resuelve ksni en el SHA aprobado con zbus 6.7.0,
+sin GTK, libappindicator, basic-toml ni zbus 5. `cargo audit -D warnings`
+terminó con código 0 sobre 175 dependencias. `ldd` resolvió todas las
+bibliotecas dinámicas. Se verificaron el tarball release instalado en un
+HOME temporal con espacios y el paquete Arch generado con
+`makepkg --repackage --nodeps`, incluidos sus recursos y permisos,
+`ExecStart`, `RestartPreventExitStatus=75` y los lanzadores validados con
+`desktop-file-validate`. `audio.rs` y los proyectos Android y protocolo
+permanecen idénticos a la base del hito.
+
 ## Reglas de veto inmediato
 
 - Rechaza el plan si toca una lista larga de archivos fuera del hito solicitado o intenta refactorizar transporte ya probado en Discord.
